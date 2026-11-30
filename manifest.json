@@ -3,7 +3,7 @@
   "name": "NoCookiesPlease",
   "version": "1.0.0",
   "description": "Automatically rejects cookie-consent banners and 'legitimate interest' toggles on every website. Fully local: no data is stored, sent, or shared.",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "121",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -21,7 +21,8 @@
     }
   },
   "background": {
-    "service_worker": "src/background.js"
+    "service_worker": "src/background.js",
+    "scripts": ["src/background.js"]
   },
   "permissions": ["declarativeNetRequest"],
   "host_permissions": ["<all_urls>"],
@@ -37,7 +38,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "nocookiesplease@jonesdesmond.github",
-      "strict_min_version": "121.0"
+      "strict_min_version": "128.0"
     }
   }
 }

@@ -5,45 +5,181 @@
     (typeof window !== "undefined" && window.NCPLabels) ||
     (typeof module !== "undefined" && module.exports ? require("./labels.js") : null);
 
+  const FILLER = new Set(L.FILLER);
+  const MAX_BUTTON_LABEL = 60; // normalized chars; longer "buttons" are not consent buttons
+  const MAX_CONTEXT_PIECE = 80; // longer sibling text is a description, not a heading
+
   function normalizeText(s) {
     return L.normalize(s);
   }
 
-  function matchesAny(text, patterns) {
+  function containsWords(t, p) {
+    return (" " + t + " ").includes(" " + p + " ");
+  }
+
+  // ---------- button labels: whole-label matching ----------
+
+  function isExact(text, phrases) {
     const t = normalizeText(text);
-    if (!t) return false;
-    for (const p of patterns) {
-      if (t.includes(p)) return true;
+    return !!t && phrases.includes(t);
+  }
+
+  // True when the label is a phrase from the list, optionally surrounded by
+  // filler words only. "Reject all cookies" matches "reject all"; "Confirm
+  // order" does not match "confirm" because "order" is not filler.
+  function matchesButtonLabel(text, phrases) {
+    const t = normalizeText(text);
+    if (!t || t.length > MAX_BUTTON_LABEL) return false;
+    if (phrases.includes(t)) return true;
+    const padded = " " + t + " ";
+    for (const p of phrases) {
+      const idx = padded.indexOf(" " + p + " ");
+      if (idx < 0) continue;
+      const rest = (padded.slice(0, idx) + " " + padded.slice(idx + p.length + 2)).trim();
+      if (!rest || rest.split(" ").every((w) => FILLER.has(w))) return true;
     }
     return false;
   }
 
-  function isRejectAll(text) {
-    return matchesAny(text, L.REJECT_ALL);
+  const isRejectAll = (text) => matchesButtonLabel(text, L.REJECT_ALL);
+  const isSettings = (text) => matchesButtonLabel(text, L.SETTINGS);
+  const isSave = (text) => matchesButtonLabel(text, L.SAVE);
+  const isAccept = (text) => matchesButtonLabel(text, L.ACCEPT);
+
+  function attr(el, name) {
+    try {
+      return (el.getAttribute && el.getAttribute(name)) || "";
+    } catch (e) {
+      return "";
+    }
   }
 
-  function isSettings(text) {
-    return matchesAny(text, L.SETTINGS);
+  function labelledByText(el) {
+    const ids = attr(el, "aria-labelledby");
+    if (!ids) return "";
+    const root = el.getRootNode ? el.getRootNode() : null;
+    const out = [];
+    for (const id of ids.split(/\s+/)) {
+      try {
+        const ref = root && root.getElementById ? root.getElementById(id) : null;
+        if (ref) out.push(ref.textContent || "");
+      } catch (e) {}
+    }
+    return out.join(" ");
   }
 
-  function isSave(text) {
-    return matchesAny(text, L.SAVE);
+  // Every candidate label of a button, checked separately (never concatenated).
+  // textContent is used instead of innerText to avoid forcing layout.
+  function buttonLabels(el) {
+    if (!el) return [];
+    const out = [attr(el, "aria-label"), labelledByText(el), attr(el, "title")];
+    try {
+      if (el.tagName === "INPUT") out.push(el.value || attr(el, "value"));
+      else out.push(el.textContent || "");
+    } catch (e) {}
+    return out.map((s) => String(s).trim()).filter(Boolean);
   }
 
-  function isNecessary(text) {
-    return matchesAny(text, L.NECESSARY);
+  // A button matches a list when one of its labels matches and none of its
+  // labels grants consent (unless that label is an explicit entry of the list,
+  // e.g. "Accept only necessary" in REJECT_ALL or "Accept selection" in SAVE).
+  function buttonMatches(el, phrases) {
+    const labels = buttonLabels(el);
+    if (!labels.some((l) => matchesButtonLabel(l, phrases))) return false;
+    for (const l of labels) {
+      if (isAccept(l) && !isExact(l, phrases)) return false;
+    }
+    return true;
   }
 
-  function isOptionalCategory(text) {
-    return matchesAny(text, L.OPTIONAL);
+  function isConsentGranting(el) {
+    return buttonLabels(el).some(isAccept);
   }
 
-  function isLegitimateInterest(text) {
-    return matchesAny(text, L.LEGITIMATE_INTEREST);
+  // ---------- toggle categories ----------
+
+  function matchesCategory(text, phrases) {
+    const t = normalizeText(text);
+    if (!t) return false;
+    const padded = " " + t;
+    for (const p of phrases) {
+      if (padded.includes(" " + p)) return true;
+    }
+    return false;
   }
 
-  function isBannerText(text) {
-    return matchesAny(text, L.BANNER_KEYWORDS);
+  const isNecessary = (text) => matchesCategory(text, L.NECESSARY);
+  const isOptionalCategory = (text) => matchesCategory(text, L.OPTIONAL);
+  const isLegitimateInterest = (text) => matchesCategory(text, L.LEGITIMATE_INTEREST);
+  const isBannerText = (text) => matchesCategory(text, L.BANNER_KEYWORDS);
+
+  function classifyText(text) {
+    if (!text || !normalizeText(text)) return null;
+    if (isLegitimateInterest(text)) return "li";
+    if (isNecessary(text)) return "necessary";
+    if (isOptionalCategory(text)) return "optional";
+    return null;
+  }
+
+  function ownToggleLabel(el) {
+    const parts = [attr(el, "aria-label"), labelledByText(el), attr(el, "title")];
+    try {
+      if (el.labels) for (const lab of el.labels) parts.push(lab.textContent || "");
+    } catch (e) {}
+    try {
+      const lab = el.closest && el.closest("label");
+      if (lab) parts.push(lab.textContent || "");
+    } catch (e) {}
+    if (el.tagName !== "INPUT") {
+      try {
+        parts.push(el.textContent || "");
+      } catch (e) {}
+    }
+    return parts.join(" ");
+  }
+
+  function isButtonishEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "BUTTON" || tag === "A") return true;
+    if (tag === "INPUT") {
+      const t = (el.type || attr(el, "type")).toLowerCase();
+      return t === "submit" || t === "button";
+    }
+    return attr(el, "role") === "button";
+  }
+
+  // Short, non-button text next to the toggle, closest level first.
+  function contextLevels(el) {
+    const levels = [];
+    let node = el.parentElement;
+    for (let i = 0; i < 3 && node; i++) {
+      const parts = [];
+      try {
+        for (const n of node.childNodes || []) {
+          if (n === el) continue;
+          if (n.nodeType === 3) parts.push(n.nodeValue || "");
+          else if (n.nodeType === 1 && !isButtonishEl(n)) {
+            const t = (n.textContent || "").trim();
+            if (t && t.length <= MAX_CONTEXT_PIECE) parts.push(t);
+          }
+        }
+      } catch (e) {}
+      levels.push(parts.join(" "));
+      node = node.parentElement;
+    }
+    return levels;
+  }
+
+  // "li" | "necessary" | "optional" | null (unlabeled)
+  function classifyToggle(el) {
+    const own = classifyText(ownToggleLabel(el));
+    if (own) return own;
+    for (const t of contextLevels(el)) {
+      const c = classifyText(t);
+      if (c) return c;
+    }
+    return null;
   }
 
   // Best-effort "on" detection for switches / checkboxes / toggle buttons.
@@ -51,8 +187,8 @@
     if (!el) return false;
     try {
       if (el.tagName === "INPUT") {
-        const type = (el.type || el.getAttribute("type") || "").toLowerCase();
-        if (type === "checkbox" || type === "radio") return !!el.checked;
+        const type = (el.type || attr(el, "type")).toLowerCase();
+        if (type === "checkbox") return !!el.checked;
         return false;
       }
       const ac = el.getAttribute("aria-checked");
@@ -66,102 +202,32 @@
     }
   }
 
-  function isButtonishEl(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName;
-    if (tag === "BUTTON" || tag === "A") return true;
-    if (tag === "INPUT") {
-      const t = (el.type || el.getAttribute("type") || "").toLowerCase();
-      return t === "submit" || t === "button";
+  function toggleIsDisabled(el) {
+    try {
+      return !!el.disabled || attr(el, "aria-disabled") === "true" || attr(el, "aria-readonly") === "true";
+    } catch (e) {
+      return false;
     }
-    return el.getAttribute("role") === "button";
-  }
-
-  function directText(el) {
-    try {
-      if (el.childNodes) {
-        let t = "";
-        for (const n of el.childNodes) {
-          if (n.nodeType === 3) t += n.nodeValue + " ";
-        }
-        return t;
-      }
-    } catch (e) {}
-    return el._text || "";
-  }
-
-  // Text surrounding an element (for toggles whose label is a sibling span),
-  // excluding button-like siblings so a banner's other buttons don't leak in.
-  function contextText(el) {
-    const parts = [];
-    let node = el.parentElement;
-    for (let i = 0; i < 3 && node; i++) {
-      parts.push(directText(node));
-      try {
-        for (const c of node.children || []) {
-          if (c === el || isButtonishEl(c)) continue;
-          parts.push(c.textContent || "");
-        }
-      } catch (e) {}
-      node = node.parentElement;
-    }
-    return parts.join(" ").slice(0, 240);
-  }
-
-  // Collect every human-readable string that could label an element.
-  // includeContext=false (buttons): own text + ARIA/label associations only.
-  // includeContext=true (toggles): also surrounding non-button text.
-  function elementLabel(el, includeContext) {
-    if (!el) return "";
-    const parts = [];
-    const ga = (name) => {
-      try {
-        return el.getAttribute(name) || "";
-      } catch (e) {
-        return "";
-      }
-    };
-    parts.push(ga("aria-label"));
-    const labelledby = ga("aria-labelledby");
-    if (labelledby) {
-      const root = el.getRootNode ? el.getRootNode() : null;
-      for (const id of labelledby.split(/\s+/)) {
-        try {
-          const ref = root && root.getElementById ? root.getElementById(id) : null;
-          if (ref) parts.push(ref.textContent || "");
-        } catch (e) {}
-      }
-    }
-    try {
-      if (el.labels) for (const lab of el.labels) parts.push(lab.textContent || "");
-    } catch (e) {}
-    try {
-      const lab = el.closest && el.closest("label");
-      if (lab) parts.push(lab.textContent || "");
-    } catch (e) {}
-    parts.push(ga("title"), ga("placeholder"), ga("value"));
-    try {
-      if (el.tagName === "INPUT" && el.value) parts.push(el.value);
-    } catch (e) {}
-    try {
-      parts.push(el.innerText || el.textContent || "");
-    } catch (e) {}
-    if (includeContext) parts.push(contextText(el));
-    return parts.join(" ");
   }
 
   const api = {
     normalizeText,
-    matchesAny,
+    matchesButtonLabel,
     isRejectAll,
     isSettings,
     isSave,
+    isAccept,
+    buttonLabels,
+    buttonMatches,
+    isConsentGranting,
     isNecessary,
     isOptionalCategory,
     isLegitimateInterest,
     isBannerText,
+    classifyToggle,
     toggleIsOn,
-    elementLabel,
+    toggleIsDisabled,
+    isButtonishEl,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

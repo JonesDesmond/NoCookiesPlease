@@ -2,8 +2,13 @@
   "name": "nocookiesplease",
   "version": "1.0.0",
   "private": true,
-  "description": "Local-only browser extension that auto-rejects cookie-consent banners and 'legitimate interest' toggles. No dependencies.",
+  "description": "Local-only browser extension that auto-rejects cookie-consent banners and 'legitimate interest' toggles. No runtime dependencies.",
   "scripts": {
-    "test": "node test/matcher.test.js && node test/manifest.test.js && node test/content.smoke.test.js reject && node test/content.smoke.test.js toggles && node test/content.smoke.test.js prompt"
+    "test": "npm run test:unit && npm run test:browser",
+    "test:unit": "node test/matcher.test.js && node test/manifest.test.js && node test/background.test.js && node test/content.smoke.test.js reject && node test/content.smoke.test.js toggles && node test/content.smoke.test.js prompt",
+    "test:browser": "node test/browser.test.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.50.0"
   }
 }

@@ -1,6 +1,8 @@
 "use strict";
 
 // Smoke test for src/content.js using a minimal fake DOM.
+// Fast, dependency-free sanity check. The fake DOM cannot model real browser
+// behaviour (event activation, layout); test/browser.test.js covers that.
 // Usage: node test/content.smoke.test.js <reject|toggles|prompt>
 
 const assert = require("assert");
@@ -169,6 +171,18 @@ class El {
     }
     return null;
   }
+  get isConnected() {
+    let n = this;
+    while (n.parentElement) n = n.parentElement;
+    return n === doc || (n._root && n._root.host ? n._root.host.isConnected : false);
+  }
+  matches(sel) {
+    return sel.split(",").some((g) => matchCompound(this, g.trim()));
+  }
+  contains(o) {
+    for (let n = o; n; n = n.parentElement) if (n === this) return true;
+    return false;
+  }
   getBoundingClientRect() {
     return { width: 10, height: 10 };
   }
@@ -179,12 +193,16 @@ class El {
     if (ev && ev.type === "click") this._fireClick();
     return true;
   }
-  _fireClick() {
+  _fireClick(isTrusted) {
     for (const fn of this.listeners.click || []) {
       try {
-        fn({ type: "click" });
+        fn({ type: "click", isTrusted: !!isTrusted });
       } catch (e) {}
     }
+  }
+  // A real user click (isTrusted); el.click() from scripts is untrusted.
+  userClick() {
+    this._fireClick(true);
   }
   click() {
     this.clicked++;
@@ -216,13 +234,13 @@ const fakeWindow = {
   addEventListener: () => {},
   NCPLabels: require("../src/labels.js"),
   NCPMatcher: require("../src/matcher.js"),
-  __ncpPromptDelay: 50,
 };
 fakeWindow.top = fakeWindow;
 
 global.window = fakeWindow;
 global.document = doc;
-global.location = { hostname: "example.com" };
+global.location = { hostname: "example.com", href: "https://example.com/", origin: "https://example.com", pathname: "/", search: "" };
+global.getComputedStyle = (el) => ({ position: el._position || "static" });
 global.MutationObserver = class {
   observe() {}
 };
@@ -243,7 +261,7 @@ global.chrome = {
       sentMessages.push(msg);
       if (!cb) return;
       if (msg.type === "ncp:status") cb({ blocked: false, prompted: false, supported: true });
-      else if (msg.type === "ncp:shouldPrompt") cb({ prompt: true });
+      else if (msg.type === "ncp:claimPrompt") cb({ prompt: true });
       else cb({ ok: true });
     },
   },
@@ -260,6 +278,7 @@ function el(tag, text, attrs) {
 
 function buildRejectBanner() {
   const banner = el("div", "We value your privacy. We use cookies.");
+  banner._position = "fixed";
   const accept = el("button", "Accept all");
   const reject = el("button", "Reject all");
   banner.appendChild(accept);
@@ -270,11 +289,13 @@ function buildRejectBanner() {
 
 function buildTogglesBanner() {
   const banner = el("div", "This site uses cookies to improve your experience.");
+  banner._position = "fixed";
   const manage = el("button", "Manage preferences");
   banner.appendChild(manage);
   doc.body.appendChild(banner);
 
   const panel = el("div", "Cookie preferences — choose what you allow.");
+  panel._position = "fixed";
   const liLabel = el("label", "Legitimate interest");
   const li = el("input", "", { type: "checkbox", "aria-checked": "true" });
   li.checked = true;
@@ -300,10 +321,15 @@ function buildTogglesBanner() {
 
 function buildAcceptOnlyBanner() {
   const banner = el("div", "We use cookies. Accept our privacy policy.");
+  banner._position = "fixed";
   const accept = el("button", "Accept all");
   banner.appendChild(accept);
   doc.body.appendChild(banner);
   return { banner, accept };
+}
+
+function promptHosts() {
+  return doc.documentElement.children.filter((e) => /^ncp-/.test(e.id));
 }
 
 // ---------- run ----------
@@ -324,10 +350,7 @@ async function main() {
     await sleep(300);
     assert.ok(built.reject.clicked > 0, "reject-all button must be clicked");
     assert.strictEqual(built.accept.clicked, 0, "accept-all must NOT be clicked");
-    assert.ok(
-      !queryAll(doc, "#ncp-prompt-host").length,
-      "no prompt should appear when reject succeeds"
-    );
+    assert.ok(!promptHosts().length, "no prompt should appear when reject succeeds");
     console.log("scenario reject: OK");
   } else if (scenario === "toggles") {
     await sleep(1500);
@@ -338,24 +361,27 @@ async function main() {
     assert.ok(built.save.clicked > 0, "save button must be clicked");
     console.log("scenario toggles: OK");
   } else if (scenario === "prompt") {
-    await sleep(600);
+    await sleep(6800); // prompt appears after ~6 s without a reject option
     assert.strictEqual(built.accept.clicked, 0, "accept-all must NOT be clicked");
-    const hosts = queryAll(doc, "#ncp-prompt-host");
+    const hosts = promptHosts();
     assert.strictEqual(hosts.length, 1, "prompt host must be added to the page");
     assert.ok(
-      sentMessages.some((m) => m.type === "ncp:shouldPrompt"),
-      "shouldPrompt must be sent to background"
+      sentMessages.some((m) => m.type === "ncp:claimPrompt"),
+      "claimPrompt must be sent to background"
     );
     const blockBtns = queryAll(hosts[0].shadowRoot, "button").filter((b) =>
       b.textContent.includes("block cookies")
     );
     assert.strictEqual(blockBtns.length, 1, "prompt must offer a block option");
-    blockBtns[0].click();
+    blockBtns[0].click(); // untrusted (page script) click must be ignored
+    await sleep(50);
+    assert.ok(!sentMessages.some((m) => m.type === "ncp:decision"), "untrusted click must not decide");
+    blockBtns[0].userClick();
     await sleep(50);
     const decision = sentMessages.find((m) => m.type === "ncp:decision");
     assert.ok(decision, "decision message must be sent");
     assert.strictEqual(decision.action, "block");
-    assert.strictEqual(decision.host, "example.com");
+    assert.strictEqual(decision.host, undefined, "content scripts must not name the host");
     assert.strictEqual(
       built.banner.style._props.display,
       "none",

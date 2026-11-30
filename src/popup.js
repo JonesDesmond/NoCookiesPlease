@@ -7,6 +7,8 @@ const statusEl = document.getElementById("status");
 const noteEl = document.getElementById("note");
 const rejectBtn = document.getElementById("rejectNow");
 const blockBtn = document.getElementById("toggleBlock");
+const grantBtn = document.getElementById("grantAccess");
+const ALL_SITES = { origins: ["<all_urls>"] };
 
 let currentTab = null;
 let currentHost = "";
@@ -46,8 +48,8 @@ async function refresh() {
     statusEl.textContent = "Not active on this page (browser-internal page?).";
   } else {
     const parts = [];
-    if (frame.rejected) parts.push("cookie banner auto-rejected");
-    else if (frame.handled) parts.push("banner handled");
+    if (frame.rejected) parts.push("cookie banner rejected");
+    else if (frame.handled) parts.push("reject clicked, banner still visible");
     else if (frame.bannerFound) parts.push("banner detected, no reject-all found");
     else parts.push("no cookie banner detected");
     if (frame.promptVisible) parts.push("asking you on the page");
@@ -63,14 +65,34 @@ async function refresh() {
     blockBtn.classList.remove("blocking");
   }
 
-  if (bg.supported === false) {
+  if (bg.ok === false && bg.error) {
+    noteEl.textContent = "Cannot block cookies here: " + bg.error + ".";
+  } else if (bg.supported === false) {
     noteEl.textContent = "This browser cannot strip cookie headers; only banner rejection/hiding is available.";
   } else {
     noteEl.textContent = "";
   }
 }
 
+// Firefox lets users revoke host access; without it nothing runs on pages.
+async function checkAccess() {
+  try {
+    if (!chrome.permissions || !chrome.permissions.contains) return;
+    grantBtn.hidden = await chrome.permissions.contains(ALL_SITES);
+  } catch (e) {}
+}
+
+grantBtn.addEventListener("click", async () => {
+  try {
+    if (await chrome.permissions.request(ALL_SITES)) {
+      grantBtn.hidden = true;
+      noteEl.textContent = "Access granted. Reload the page to apply.";
+    }
+  } catch (e) {}
+});
+
 async function init() {
+  checkAccess();
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     currentTab = tabs && tabs[0];
@@ -83,7 +105,8 @@ async function init() {
     return;
   }
   try {
-    currentHost = new URL(currentTab.url).hostname;
+    const u = new URL(currentTab.url);
+    currentHost = u.protocol === "http:" || u.protocol === "https:" ? u.hostname : "";
   } catch (e) {
     currentHost = "";
   }
@@ -107,7 +130,7 @@ blockBtn.addEventListener("click", async () => {
   const bg = await sendToBackground({ type: "ncp:status", host: currentHost });
   const res = bg.blocked
     ? await sendToBackground({ type: "ncp:unblock", host: currentHost })
-    : await sendToBackground({ type: "ncp:block", host: currentHost });
+    : await sendToBackground({ type: "ncp:block", host: currentHost, tabId: currentTab && currentTab.id });
   if (res && res.ok === false) {
     noteEl.textContent = "Cookie-header blocking failed here: " + (res.error || "not supported in this browser") + ". Banner hiding still works.";
   }

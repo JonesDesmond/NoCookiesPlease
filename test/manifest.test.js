@@ -25,8 +25,12 @@ assert.strictEqual(cs.run_at, "document_start");
 assert.strictEqual(cs.all_frames, true);
 assert.strictEqual(cs.match_about_blank, true);
 
+// Firefox only runs background.scripts; Chromium only runs background.service_worker.
+assert.ok(manifest.background.service_worker, "background.service_worker (Chromium) is required");
+assert.deepStrictEqual(manifest.background.scripts, [manifest.background.service_worker], "background.scripts (Firefox) must load the same file");
+
 // Every referenced file must exist.
-const referenced = [...cs.js, manifest.background.service_worker, manifest.action.default_popup, ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon)];
+const referenced = [...cs.js, manifest.background.service_worker, ...manifest.background.scripts, manifest.action.default_popup, ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon)];
 for (const f of referenced) {
   assert.ok(fs.existsSync(path.join(root, f)), "missing file referenced by manifest: " + f);
 }
@@ -39,14 +43,30 @@ assert.ok(!/https?:\/\//.test(manifestStr), "manifest must not reference remote 
 const popupDir = path.join(root, "src");
 assert.ok(fs.existsSync(path.join(popupDir, "popup.css")));
 
-// Source files must not perform network calls or use storage.
-for (const f of ["src/content.js", "src/background.js", "src/popup.js"]) {
+// Source files must not perform network calls, load code, or use storage.
+// (Static check; test/browser.test.js also asserts no requests at runtime.)
+const FORBIDDEN = [
+  [/\bfetch\s*\(/, "fetch()"],
+  [/XMLHttpRequest/, "XHR"],
+  [/\bsendBeacon\b/, "navigator.sendBeacon"],
+  [/\bWebSocket\b/, "WebSocket"],
+  [/\bEventSource\b/, "EventSource"],
+  [/\bRTCPeerConnection\b/, "WebRTC"],
+  [/\bnew\s+Image\b/, "image beacons"],
+  [/\bimportScripts\b/, "importScripts"],
+  [/\bimport\s*\(/, "dynamic import()"],
+  [/\beval\s*\(|\bnew\s+Function\b/, "eval / new Function"],
+  [/\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write/, "HTML injection sinks"],
+  [/\.(src|href|action)\s*=(?!=)/, "URL assignments"],
+  [/connectNative|sendNativeMessage/, "native messaging"],
+  [/chrome\.storage|browser\.storage|localStorage|sessionStorage|indexedDB/, "storage"],
+  [/https?:\/\//, "remote URLs"],
+];
+const srcFiles = fs.readdirSync(path.join(root, "src")).filter((f) => /\.(js|html)$/.test(f)).map((f) => "src/" + f);
+for (const f of srcFiles) {
   const raw = fs.readFileSync(path.join(root, f), "utf8");
-  const src = raw.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
-  assert.ok(!/\bfetch\s*\(/.test(src), f + " must not call fetch()");
-  assert.ok(!/XMLHttpRequest/.test(src), f + " must not use XHR");
-  assert.ok(!/chrome\.storage/.test(src), f + " must not use chrome.storage");
-  assert.ok(!/https?:\/\//.test(src), f + " must not contain remote URLs");
+  const src = raw.replace(/(^|[^:])\/\/[^\n]*/g, "$1").replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const [re, what] of FORBIDDEN) assert.ok(!re.test(src), f + " must not use " + what);
 }
 
 console.log("manifest.test.js: all assertions passed");

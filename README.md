@@ -8,10 +8,19 @@ A browser extension (Chrome, Edge, Firefox, Safari) that automatically **rejects
 
 A content script runs at `document_start` in **every page and every frame** (many consent banners live inside cross-origin iframes), pierces shadow DOM, and rescans the page for ~25 s:
 
-1. **Reject-all first.** Clicks "Reject all / Decline / Only necessary / …" using known CMP selectors (OneTrust, Cookiebot, CookieYes, Quantcast, Osano, …) plus generic label matching in **English, German, French, Spanish, Italian, Dutch, and Greek** (diacritics-insensitive).
-2. **No reject-all? Open preferences.** Clicks "Manage / Settings / Preferences", then switches **off** every optional category (marketing, analytics, personalization, …) and **always off** any toggle labeled "legitimate interest" ("berechtigtes Interesse", "intérêt légitime", "interés legítimo", "interesse legittimo", "gerechtvaardigd belang", "έννομο συμφέρον", …). Strictly-necessary/functional categories stay on. Then clicks "Save / Confirm".
+1. **Reject-all first.** Clicks "Reject all / Decline / Only necessary / …" using known CMP selectors (OneTrust, Cookiebot, CookieYes, Osano, Didomi) plus generic label matching in **English, German, French, Spanish, Italian, Dutch, and Greek** (diacritics-insensitive).
+2. **No reject-all? Open preferences.** Clicks "Manage / Settings / Preferences", then switches **off** every toggle that is not strictly necessary: optional categories (marketing, analytics, personalization, …), unlabeled purposes, and **always** any toggle labeled "legitimate interest" ("berechtigtes Interesse", "intérêt légitime", "interés legítimo", "interesse legittimo", "gerechtvaardigd belang", "έννομο συμφέρον", …). Strictly-necessary/functional categories stay on. Only once every one of those toggles is *verified* off does it click "Save / Confirm"; if a toggle refuses to switch off, nothing is saved.
 3. **Still nothing?** After ~6 s the top page asks *you* (small in-page card): **Hide banner**, **Hide + block cookies on this site (this session)**, or **Leave banner**. Asked at most once per site per browser session.
-4. **Optional hard block.** "Block cookies on this site" adds a *session-only* `declarativeNetRequest` rule that strips `Set-Cookie` response headers for that host. Supported in Chromium; Firefox/Safari support varies, and the toolbar popup tells you when it isn't available. Note: blocking cookies on a site can break logins there.
+4. **Optional hard block.** "Block cookies on this site" adds *session-only* `declarativeNetRequest` rules that remove the `Cookie` and `Set-Cookie` headers on every request **to** the site and every request the site's pages **make** (including third-party trackers). Scripts on the page can still keep data in the page itself (`document.cookie`, local storage), so this is strong but not absolute. The toolbar popup tells you when the browser does not support it. Note: blocking cookies on a site can break logins there.
+
+### What it will never click
+
+Auto-clicking runs on every site, including ones you are logged into, so it is deliberately conservative:
+
+- Only buttons inside a real consent banner count: a known CMP root, or a dialog / fixed / sticky overlay (or a `cookie`/`consent`-named container) whose text mentions cookies or consent. Footers, checkout pages and account settings pages do not qualify, even if they mention "privacy".
+- A button's **whole** label must match ("Reject all cookies" matches, "Decline invitation" or "Confirm order" do not). Anything labeled like "Accept / Agree / Allow all" is never clicked.
+- Links that would navigate to another page, and buttons in forms with password or card fields, are never clicked.
+- Exactly one click per action, at most two clicks per element and 15 per page. Success is only reported once the banner actually disappears.
 
 The toolbar popup shows the status of the current page and offers "Reject cookies on this page now" plus the session-only per-site cookie block.
 
@@ -26,7 +35,8 @@ The toolbar popup shows the status of the current page and offers "Reject cookie
 
 ### Firefox
 
-- Temporary: `about:debugging` → **This Firefox** → **Load Temporary Add-on** → select `manifest.json`. Requires Firefox ≥ 121 (MV3 service workers).
+- Temporary: `about:debugging` → **This Firefox** → **Load Temporary Add-on** → select `manifest.json`. Requires Firefox ≥ 128 (Firefox runs `background.scripts`; Chromium runs `background.service_worker`; the manifest declares both).
+- Firefox lets you withdraw the extension's access to websites (about:addons → Permissions). If you do, the toolbar popup shows an **Allow NoCookiesPlease on all websites** button.
 - Permanent: submit to AMO (the `browser_specific_settings.gecko.id` is already set), or self-sign with `web-ext sign`.
 
 ### Safari (macOS)
@@ -48,7 +58,8 @@ Then open `safari/NoCookiesPlease.xcodeproj` in Xcode, set your Apple Developer 
 ## Privacy guarantees
 
 - No `storage` permission is requested or used; nothing is written to disk by the extension.
-- No network requests are made by the extension at all (enforced by `test/manifest.test.js`).
+- No network requests are made by the extension at all (checked statically by `test/manifest.test.js` and at runtime by `test/browser.test.js`).
+- Web pages cannot drive the extension: content scripts can only act on the site of their own tab (the background takes the site from the browser, never from the message), only the toolbar popup can block/unblock a site, and the in-page card ignores clicks that do not come from the user.
 - Per-site prompts and cookie blocks live only in memory / session rules and disappear when the browser closes.
 - All matching (CMP selectors, multi-language labels) is bundled locally in `src/labels.js`.
 
@@ -60,16 +71,14 @@ Then open `safari/NoCookiesPlease.xcodeproj` in Xcode, set your Apple Developer 
 
 ## Development
 
-No dependencies. Run the tests with Node.js:
+No runtime dependencies. The end-to-end tests load the real extension into Chromium with Playwright:
 
 ```bash
-npm test
-# or directly:
-node test/matcher.test.js
-node test/manifest.test.js
-node test/content.smoke.test.js reject
-node test/content.smoke.test.js toggles
-node test/content.smoke.test.js prompt
+npm install
+npx playwright install chromium
+npm test              # unit + browser tests
+npm run test:unit     # Node-only, no browser needed
+npm run test:browser  # real-browser scenarios (banners, toggles, false positives, cookie blocking)
 ```
 
 Regenerate the icons (pure-stdlib PNG writer):
@@ -89,5 +98,5 @@ src/background.js      service worker: session-only cookie-block rules, in-memor
 src/popup.*            toolbar popup (page status, reject-now, per-site session block)
 icons/                 generated toolbar icons
 tools/gen_icons.py     icon generator
-test/                  zero-dependency Node tests
+test/                  Node unit tests + Playwright end-to-end tests (test/browser.test.js)
 ```

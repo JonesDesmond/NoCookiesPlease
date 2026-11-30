@@ -9,40 +9,46 @@
 
   const IS_TOP = window.top === window;
   const HOST = location.hostname;
-  const PROMPT_HOST_ID = "ncp-prompt-host";
 
   const BTN_SEL = "button, [role='button'], a, input[type='submit'], input[type='button']";
-  const TOGGLE_SEL = "input[type='checkbox'], input[type='radio'], [role='switch'], [role='checkbox'], [aria-pressed], [aria-checked]";
+  const TOGGLE_SEL = "input[type='checkbox'], [role='switch'], [role='checkbox'], [aria-pressed]";
+  const CMP_ROOT_SEL = L.CMP_ROOTS.join(", ");
+  const SPECIFIC_REJECT_SEL = L.SPECIFIC_REJECT.join(", ");
+  const COOKIEISH_ATTR = /cookie|consent|gdpr|\bcmp\b/i;
 
   const SCAN_TICK_MS = 400;
   const SCAN_WINDOW_MS = 25000;
-  const SETTINGS_RETRY_MS = 2500;
-  const PROMPT_DELAY_MS =
-    typeof window !== "undefined" && typeof window.__ncpPromptDelay === "number"
-      ? window.__ncpPromptDelay
-      : 6000;
+  const PROMPT_DELAY_MS = 6000;
+  const ANCESTOR_DEPTH = 12;
+  const BANNER_TEXT_MAX = 6000;
+  const MAX_CLICKS_PER_ELEMENT = 2;
+  const MAX_CLICKS_PER_PAGE = 15;
+  const RECLICK_GAP_MS = 1500;
+  const VERIFY_WINDOW_MS = 3000;
+  const SETTINGS_ATTEMPTS = 2;
+  const MUTATION_THROTTLE_MS = 250;
 
   const state = {
-    handled: false,
-    rejected: false,
+    handled: false, // a reject/save click was made
+    rejected: false, // ...and the banner went away afterwards (verified)
     bannerFound: false,
     promptVisible: false,
-    promptAllowed: null,
+    promptAsked: false,
     hideMode: false,
-    lastSettingsClick: 0,
     startedAt: 0,
+    clicks: 0,
+    settingsClicks: 0,
+    pending: null, // { el, banner, at } awaiting verification
   };
 
-  // ---------- shadow-DOM-aware traversal ----------
+  let clickLog = new WeakMap(); // element -> { n, at }
 
-  function isNcpNode(el) {
-    let node = el;
-    while (node) {
-      if (node.nodeType === 1 && node.id === PROMPT_HOST_ID) return true;
-      const root = node.getRootNode ? node.getRootNode() : null;
-      node = root && root.host ? root.host : null;
-    }
-    return false;
+  // ---------- DOM helpers (shadow-DOM aware) ----------
+
+  function parentAcross(node) {
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode ? node.getRootNode() : null;
+    return root && root.host ? root.host : null;
   }
 
   function deepQueryAll(selector, root) {
@@ -51,16 +57,16 @@
     const stack = [root || document];
     while (stack.length && budget > 0) {
       const node = stack.pop();
-      let els;
       try {
-        els = node.querySelectorAll(selector);
+        if (node !== document && node.nodeType === 1 && node.matches(selector)) out.push(node);
+      } catch (e) {}
+      try {
+        for (const el of node.querySelectorAll(selector)) {
+          budget--;
+          out.push(el);
+        }
       } catch (e) {
         continue;
-      }
-      for (const el of els) {
-        budget--;
-        if (isNcpNode(el)) continue;
-        out.push(el);
       }
       let all;
       try {
@@ -69,9 +75,8 @@
         continue;
       }
       for (const el of all) {
-        budget--;
-        if (budget <= 0) break;
-        if (el.shadowRoot && !isNcpNode(el)) stack.push(el.shadowRoot);
+        if (--budget <= 0) break;
+        if (el.shadowRoot) stack.push(el.shadowRoot);
       }
     }
     return out;
@@ -79,153 +84,263 @@
 
   function visible(el) {
     try {
+      if (!el.isConnected) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
+      if (!(r.width > 0 && r.height > 0)) return false;
+      if (typeof el.checkVisibility === "function") {
+        return el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+      }
+      return true;
     } catch (e) {
       return false;
     }
   }
 
-  function clickEl(el) {
+  function attr(el, name) {
     try {
-      el.click();
-    } catch (e) {}
+      return el.getAttribute(name) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // ---------- click safety ----------
+
+  function navigatesAway(a) {
+    const href = a.getAttribute("href");
+    if (href === null) return false;
+    const h = href.trim();
+    if (h === "" || h.startsWith("#") || /^javascript:/i.test(h)) return false;
     try {
-      el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+      const u = new URL(h, location.href);
+      return !(u.origin === location.origin && u.pathname === location.pathname && u.search === location.search);
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function inSensitiveForm(el) {
+    try {
+      const form = el.form || (el.closest && el.closest("form"));
+      return !!(form && form.querySelector("input[type='password'], [autocomplete^='cc-']"));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function underClickCaps(el) {
+    if (state.clicks >= MAX_CLICKS_PER_PAGE) return false;
+    const log = clickLog.get(el);
+    return !(log && (log.n >= MAX_CLICKS_PER_ELEMENT || Date.now() - log.at < RECLICK_GAP_MS));
+  }
+
+  function canClickButton(el) {
+    if (!el || !el.isConnected || !M.isButtonishEl(el)) return false;
+    if (el.disabled || attr(el, "aria-disabled") === "true") return false;
+    if (!underClickCaps(el)) return false;
+    if (el.tagName === "A" && navigatesAway(el)) return false;
+    if (inSensitiveForm(el)) return false;
+    return visible(el);
+  }
+
+  // Exactly ONE click. el.click() already dispatches a click event; firing a
+  // second synthetic event would flip checkboxes back and double-submit forms.
+  function clickOnce(el) {
+    const log = clickLog.get(el) || { n: 0, at: 0 };
+    log.n++;
+    log.at = Date.now();
+    clickLog.set(el, log);
+    state.clicks++;
+    try {
+      if (typeof el.click === "function") el.click();
+      else el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
     } catch (e) {}
-    return true;
   }
 
   // ---------- banner discovery ----------
 
-  function isButtonish(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName;
-    if (tag === "BUTTON" || tag === "A") return true;
-    if (tag === "INPUT") {
-      const t = (el.getAttribute("type") || "").toLowerCase();
-      return t === "submit" || t === "button";
-    }
-    if (el.getAttribute("role") === "button") return true;
-    const cls = typeof el.className === "string" ? el.className : "";
-    return /(^|\s|[_-])(btn|button)/i.test(cls);
+  function isCookieText(t) {
+    return M.isLegitimateInterest(t) || (" " + M.normalizeText(t)).includes(" cookie");
   }
 
-  // Walk up from each button to the nearest small ancestor whose text mentions
-  // cookies/consent/privacy — that ancestor is treated as a banner container.
-  function findBanners() {
-    const found = new Set();
-    const btns = deepQueryAll(BTN_SEL);
-    for (const b of btns) {
-      if (!isButtonish(b)) continue;
-      let node = b;
-      for (let i = 0; i < 10 && node; i++) {
-        const root = node.getRootNode ? node.getRootNode() : null;
-        node = node.parentElement || (root && root.host) || null;
-        if (!node || node.nodeType !== 1 || isNcpNode(node)) continue;
-        const txt = M.normalizeText(node.textContent || "");
-        if (txt.length > 3000) continue;
-        if (M.isBannerText(txt)) {
-          found.add(node);
-          break;
-        }
+  function isOverlayLike(el) {
+    if (el.tagName === "DIALOG") return true;
+    const role = attr(el, "role");
+    if (role === "dialog" || role === "alertdialog") return true;
+    if (attr(el, "aria-modal") === "true") return true;
+    try {
+      if (el.matches(CMP_ROOT_SEL)) return true;
+    } catch (e) {}
+    try {
+      const pos = getComputedStyle(el).position;
+      return pos === "fixed" || pos === "sticky";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function hasCookieishAttrs(el) {
+    const cls = typeof el.className === "string" ? el.className : "";
+    return COOKIEISH_ATTR.test(el.id || "") || COOKIEISH_ATTR.test(cls) || COOKIEISH_ATTR.test(attr(el, "aria-label"));
+  }
+
+  // A container counts as a consent banner when it is overlay-like (dialog,
+  // fixed/sticky, known CMP root) and mentions consent/cookies, or when its
+  // id/class/aria-label say "cookie/consent" and its text mentions cookies.
+  // Plain page sections (footers, checkout forms, settings pages) never count.
+  function verifiedContainer(el, cache) {
+    if (cache.has(el)) return cache.get(el);
+    let ok = false;
+    const overlay = isOverlayLike(el);
+    if (overlay || hasCookieishAttrs(el)) {
+      const raw = el.textContent || "";
+      if (raw.length <= BANNER_TEXT_MAX * 2) {
+        const t = M.normalizeText(raw);
+        if (t.length <= BANNER_TEXT_MAX) ok = isCookieText(t) || (overlay && M.isBannerText(t));
       }
     }
-    return Array.from(found);
+    cache.set(el, ok);
+    return ok;
+  }
+
+  function frameBodyIsBanner(cache) {
+    // Consent dialogs are often a whole (cross-origin) iframe; there the frame
+    // body itself is the banner. Never applies to the top-level page.
+    const body = document.body;
+    if (IS_TOP || !body) return null;
+    if (cache.has(body)) return cache.get(body) ? body : null;
+    const raw = body.textContent || "";
+    const ok = raw.length <= BANNER_TEXT_MAX * 2 && M.isBannerText(raw) && M.normalizeText(raw).length <= BANNER_TEXT_MAX;
+    cache.set(body, ok);
+    return ok ? body : null;
+  }
+
+  function containerFor(el, cache) {
+    let node = el;
+    for (let i = 0; i < ANCESTOR_DEPTH && node; i++) {
+      node = parentAcross(node);
+      if (!node || node.nodeType !== 1) break;
+      if (node === document.body || node === document.documentElement) break;
+      if (verifiedContainer(node, cache)) return node;
+    }
+    return frameBodyIsBanner(cache);
+  }
+
+  function isConsentButton(b) {
+    return (
+      M.buttonMatches(b, L.REJECT_ALL) ||
+      M.buttonMatches(b, L.SAVE) ||
+      M.buttonMatches(b, L.SETTINGS) ||
+      M.isConsentGranting(b)
+    );
+  }
+
+  function findBanners(cache) {
+    const found = new Set();
+    for (const r of deepQueryAll(CMP_ROOT_SEL)) found.add(r);
+    for (const b of deepQueryAll(BTN_SEL)) {
+      if (!M.isButtonishEl(b)) continue;
+      if ((b.textContent || "").length > 200) continue;
+      if (!isConsentButton(b)) continue;
+      const c = containerFor(b, cache);
+      if (c) found.add(c);
+    }
+    // Keep only banners currently showing a consent button (CMP wrappers stay
+    // in the DOM after consent was given), and drop nested duplicates.
+    const list = Array.from(found).filter((banner) =>
+      deepQueryAll(BTN_SEL, banner).some((b) => M.isButtonishEl(b) && isConsentButton(b) && visible(b))
+    );
+    return list.filter((b) => !list.some((o) => o !== b && o.contains(b)));
   }
 
   // ---------- actions ----------
 
-  function tryReject() {
-    for (const sel of L.SPECIFIC_REJECT) {
-      let els;
-      try {
-        els = deepQueryAll(sel);
-      } catch (e) {
-        continue;
-      }
-      for (const el of els) {
-        if (visible(el)) {
-          clickEl(el);
-          state.rejected = true;
-          state.handled = true;
-          return true;
-        }
-      }
+  function markPending(el, banner) {
+    state.handled = true;
+    state.pending = { el, banner, at: Date.now() };
+  }
+
+  function tryRejectSpecific(cache) {
+    for (const el of deepQueryAll(SPECIFIC_REJECT_SEL)) {
+      if (M.isConsentGranting(el) && !M.buttonMatches(el, L.REJECT_ALL)) continue;
+      if (!canClickButton(el)) continue;
+      clickOnce(el);
+      markPending(el, containerFor(el, cache) || el);
+      return true;
     }
-    for (const banner of findBanners()) {
+    return false;
+  }
+
+  function tryRejectGeneric(banners) {
+    for (const banner of banners) {
       for (const b of deepQueryAll(BTN_SEL, banner)) {
-        if (!isButtonish(b)) continue;
-        const label = M.elementLabel(b, false);
-        if (M.isRejectAll(label) && visible(b)) {
-          clickEl(b);
-          state.rejected = true;
-          state.handled = true;
-          return true;
-        }
+        if (!M.buttonMatches(b, L.REJECT_ALL) || !canClickButton(b)) continue;
+        clickOnce(b);
+        markPending(b, banner);
+        return true;
       }
     }
     return false;
   }
 
-  function tryOpenSettings() {
-    const now = Date.now();
-    if (now - state.lastSettingsClick < SETTINGS_RETRY_MS) return false;
-    for (const banner of findBanners()) {
+  // Switch off every non-necessary toggle (legitimate interest, optional
+  // categories, unlabeled purposes) and report whether all of them are now
+  // verified OFF.
+  function switchOffToggles(banner) {
+    let total = 0;
+    let stillOn = 0;
+    for (const t of deepQueryAll(TOGGLE_SEL, banner)) {
+      if (M.toggleIsDisabled(t)) continue;
+      if (M.classifyToggle(t) === "necessary") continue;
+      total++;
+      if (!M.toggleIsOn(t)) continue;
+      if (underClickCaps(t)) clickOnce(t);
+      if (M.toggleIsOn(t)) stillOn++;
+    }
+    return { total, allOff: total > 0 && stillOn === 0 };
+  }
+
+  function trySave(banner) {
+    for (const b of deepQueryAll(BTN_SEL, banner)) {
+      if (!M.buttonMatches(b, L.SAVE) || !canClickButton(b)) continue;
+      clickOnce(b);
+      markPending(b, banner);
+      return true;
+    }
+    return false;
+  }
+
+  function tryOpenSettings(banners) {
+    if (state.settingsClicks >= SETTINGS_ATTEMPTS) return false;
+    for (const banner of banners) {
       for (const b of deepQueryAll(BTN_SEL, banner)) {
-        if (!isButtonish(b)) continue;
-        if (M.isSettings(M.elementLabel(b, false)) && visible(b)) {
-          state.lastSettingsClick = now;
-          clickEl(b);
-          return true;
-        }
+        if (!M.buttonMatches(b, L.SETTINGS) || !canClickButton(b)) continue;
+        state.settingsClicks++;
+        clickOnce(b);
+        return true;
       }
     }
     return false;
   }
 
-  function handleToggles() {
-    let changed = false;
-    for (const banner of findBanners()) {
-      for (const t of deepQueryAll(TOGGLE_SEL, banner)) {
-        const label = M.elementLabel(t, true);
-        if (M.isLegitimateInterest(label)) {
-          if (M.toggleIsOn(t)) {
-            clickEl(t);
-            changed = true;
-          }
-          continue;
-        }
-        if (M.isNecessary(label)) continue;
-        if (M.isOptionalCategory(label)) {
-          if (M.toggleIsOn(t)) {
-            clickEl(t);
-            changed = true;
-          }
-        }
-      }
+  // After a reject/save click, wait for the banner to disappear before
+  // claiming success. Returns true while we are still waiting.
+  function verifyPending() {
+    const p = state.pending;
+    if (!p) return false;
+    if (!p.banner.isConnected || !visible(p.el)) {
+      state.rejected = true;
+      state.pending = null;
+      return true;
     }
-    return changed;
-  }
-
-  function trySave() {
-    for (const banner of findBanners()) {
-      for (const b of deepQueryAll(BTN_SEL, banner)) {
-        if (!isButtonish(b)) continue;
-        if (M.isSave(M.elementLabel(b, false)) && visible(b)) {
-          clickEl(b);
-          state.rejected = true;
-          state.handled = true;
-          return true;
-        }
-      }
-    }
+    if (Date.now() - p.at < VERIFY_WINDOW_MS) return true;
+    state.pending = null; // the click did not take (e.g. page not hydrated yet); allow retries
     return false;
   }
 
   const hiddenBanners = new WeakSet();
-  function hideBanners() {
-    for (const banner of findBanners()) {
+  function hideBanners(banners) {
+    for (const banner of banners) {
       if (hiddenBanners.has(banner)) continue;
       try {
         banner.style.setProperty("display", "none", "important");
@@ -234,30 +349,48 @@
     }
   }
 
-  // ---------- per-site prompt (top frame only) ----------
+  // ---------- hide mode ----------
 
-  function sendMsg(msg) {
+  let observer = null;
+  let mutationTimer = 0;
+  function enterHideMode() {
+    state.hideMode = true;
+    hideBanners(findBanners(new Map()));
+    if (observer || !document.documentElement) return;
     try {
-      chrome.runtime.sendMessage(msg, () => {
-        void chrome.runtime.lastError;
+      observer = new MutationObserver(() => {
+        if (mutationTimer) return;
+        mutationTimer = setTimeout(() => {
+          mutationTimer = 0;
+          try {
+            hideBanners(findBanners(new Map()));
+          } catch (e) {}
+        }, MUTATION_THROTTLE_MS);
       });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
     } catch (e) {}
   }
 
-  function askShouldPrompt() {
-    if (state.promptAllowed !== null) return;
+  // ---------- per-site prompt (top frame only) ----------
+
+  function sendMsg(msg, cb) {
     try {
-      chrome.runtime.sendMessage({ type: "ncp:shouldPrompt", host: HOST }, (res) => {
+      chrome.runtime.sendMessage(msg, (res) => {
         void chrome.runtime.lastError;
-        state.promptAllowed = !!(res && res.prompt);
-        if (state.promptAllowed) {
-          sendMsg({ type: "ncp:markPrompted", host: HOST });
-          showPrompt();
-        }
+        if (cb) cb(res);
       });
     } catch (e) {
-      state.promptAllowed = false;
+      if (cb) cb(undefined);
     }
+  }
+
+  function maybePrompt(banners) {
+    if (!IS_TOP || state.promptAsked || !banners.length || state.pending) return;
+    if (Date.now() - state.startedAt <= PROMPT_DELAY_MS) return;
+    state.promptAsked = true;
+    sendMsg({ type: "ncp:claimPrompt" }, (res) => {
+      if (res && res.prompt) showPrompt();
+    });
   }
 
   function showPrompt() {
@@ -265,12 +398,14 @@
     state.promptVisible = true;
 
     const hostEl = document.createElement("div");
-    hostEl.id = PROMPT_HOST_ID;
+    hostEl.id = "ncp-" + Math.random().toString(36).slice(2, 10);
     document.documentElement.appendChild(hostEl);
-    const root = hostEl.attachShadow({ mode: "open" });
+    // Closed: page scripts cannot reach into, restyle or press the card.
+    const root = hostEl.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = [
+      ":host{all:initial}",
       ".ncp-card{position:fixed;right:12px;bottom:12px;z-index:2147483647;max-width:320px;",
       "background:#1e1f24;color:#f1f1f1;font:13px/1.45 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;",
       "border:1px solid #3a3d46;border-radius:10px;padding:12px 14px;box-shadow:0 8px 28px rgba(0,0,0,.45);}",
@@ -295,7 +430,7 @@
 
     const p = document.createElement("p");
     p.textContent =
-      "No \u201creject all\u201d option was found on " + HOST +
+      "No “reject all” option was found on " + HOST +
       ". What should happen? (applies until the browser closes; nothing is stored)";
     card.appendChild(p);
 
@@ -306,16 +441,14 @@
       const b = document.createElement("button");
       b.textContent = label;
       if (primary) b.className = "ncp-primary";
-      b.addEventListener("click", () => {
-        sendMsg({ type: "ncp:decision", host: HOST, action });
-        if (action !== "leave") {
-          state.hideMode = true;
-          hideBanners();
-        }
+      b.addEventListener("click", (e) => {
+        if (!e.isTrusted) return; // only a real user click decides
+        sendMsg({ type: "ncp:decision", action });
+        if (action !== "leave") enterHideMode();
         state.promptVisible = false;
         try {
           hostEl.remove();
-        } catch (e) {}
+        } catch (err) {}
       });
       return b;
     };
@@ -337,26 +470,44 @@
 
   function runScan() {
     if (state.hideMode) {
-      hideBanners();
+      hideBanners(findBanners(new Map()));
       return;
     }
-    const banners = findBanners();
+    if (state.rejected) return;
+
+    const cache = new Map();
+    const banners = findBanners(cache);
     state.bannerFound = banners.length > 0;
 
-    if (state.handled) {
-      if (banners.length > 0) tryReject();
-      return;
+    if (verifyPending()) return;
+    if (tryRejectSpecific(cache)) return;
+    if (!banners.length) return;
+    if (tryRejectGeneric(banners)) return;
+
+    let sawToggles = false;
+    for (const banner of banners) {
+      const s = switchOffToggles(banner);
+      if (s.total) sawToggles = true;
+      if (s.allOff && trySave(banner)) return;
     }
+    if (!sawToggles && tryOpenSettings(banners)) return;
 
-    if (tryReject()) return;
+    maybePrompt(banners);
+  }
 
-    handleToggles();
-    if (trySave()) return;
-    tryOpenSettings();
-
-    if (banners.length > 0 && IS_TOP && Date.now() - state.startedAt > PROMPT_DELAY_MS) {
-      askShouldPrompt();
-    }
+  let loopUntil = 0;
+  let loopTimer = 0;
+  function startLoop(durationMs) {
+    loopUntil = Math.max(loopUntil, Date.now() + durationMs);
+    if (loopTimer) return;
+    const tick = () => {
+      loopTimer = 0;
+      try {
+        runScan();
+      } catch (e) {}
+      if (Date.now() < loopUntil && !state.rejected) loopTimer = setTimeout(tick, SCAN_TICK_MS);
+    };
+    tick();
   }
 
   // ---------- messaging ----------
@@ -364,12 +515,14 @@
   try {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || typeof msg !== "object") return;
+      if (sender && sender.id && sender.id !== chrome.runtime.id) return;
       if (msg.type === "ncp:hide-banner") {
-        state.hideMode = true;
-        hideBanners();
+        enterHideMode();
       } else if (msg.type === "ncp:force-run") {
-        state.handled = false;
-        runScan();
+        // Explicit user request from the popup: start over with fresh budgets.
+        Object.assign(state, { handled: false, rejected: false, pending: null, clicks: 0, settingsClicks: 0 });
+        clickLog = new WeakMap();
+        startLoop(10000);
         sendResponse({ ok: true });
       } else if (msg.type === "ncp:frame-status") {
         sendResponse({
@@ -389,36 +542,17 @@
 
   function init() {
     state.startedAt = Date.now();
-    try {
-      chrome.runtime.sendMessage({ type: "ncp:status", host: HOST }, (res) => {
-        void chrome.runtime.lastError;
-        if (res && res.blocked) {
-          state.hideMode = true;
-        }
-      });
-    } catch (e) {}
-
-    const start = Date.now();
-    const tick = () => {
-      try {
-        runScan();
-      } catch (e) {}
-      if (Date.now() - start < SCAN_WINDOW_MS) setTimeout(tick, SCAN_TICK_MS);
-    };
-    tick();
-
-    try {
-      const obs = new MutationObserver(() => {
-        if (state.hideMode) hideBanners();
-      });
-      obs.observe(document.documentElement, { childList: true, subtree: true });
-    } catch (e) {}
-
-    window.addEventListener("load", () => setTimeout(() => {
-      try {
-        runScan();
-      } catch (e) {}
-    }, 300));
+    sendMsg({ type: "ncp:status" }, (res) => {
+      if (res && res.blocked) enterHideMode();
+    });
+    startLoop(SCAN_WINDOW_MS);
+    window.addEventListener("load", () =>
+      setTimeout(() => {
+        try {
+          runScan();
+        } catch (e) {}
+      }, 300)
+    );
   }
 
   if (document.documentElement) init();
