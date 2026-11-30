@@ -3,9 +3,10 @@
 // NoCookiesPlease background script (service worker in Chromium, event page
 // in Firefox).
 // Privacy contract: this script never performs network requests and never
-// touches chrome.storage. Prompt state lives in memory; cookie blocks live in
-// session-scoped declarativeNetRequest rules. Both are wiped when the browser
-// closes.
+// writes to disk. Prompt state lives in memory; cookie blocks live in
+// session-scoped declarativeNetRequest rules; the "denied" counters live in
+// chrome.storage.session (memory-only, numbers and tab ids, never site
+// names). All of it is wiped when the browser closes.
 //
 // Trust model: content scripts run inside arbitrary web pages and are treated
 // as untrusted. They can only act on the site of the tab they run in (taken
@@ -127,6 +128,123 @@ function removeBlock(host) {
   });
 }
 
+// ---------- metrics ----------
+// Counts of what the extension actually did, per tab (current page) and for
+// the whole browser session. Kept in storage.session so they survive the
+// background script being stopped while idle.
+
+const METRIC_KINDS = ["rejected", "li", "optional", "hidden"];
+const MAX_METRIC_STEP = 100; // per message; real pages report a handful
+const METRICS_KEY = "ncpMetrics";
+
+const sessionStore =
+  typeof chrome !== "undefined" && chrome.storage && chrome.storage.session ? chrome.storage.session : null;
+let memoryMetrics = null; // fallback when storage.session is unavailable
+
+try {
+  if (sessionStore && sessionStore.setAccessLevel) {
+    sessionStore.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+  }
+} catch (e) {}
+
+function emptyCounts() {
+  const c = {};
+  for (const k of METRIC_KINDS) c[k] = 0;
+  return c;
+}
+
+async function loadMetrics() {
+  if (!sessionStore) return memoryMetrics || { session: emptyCounts(), tabs: {} };
+  try {
+    const got = await sessionStore.get(METRICS_KEY);
+    return got[METRICS_KEY] || { session: emptyCounts(), tabs: {} };
+  } catch (e) {
+    return { session: emptyCounts(), tabs: {} };
+  }
+}
+
+async function saveMetrics(m) {
+  if (!sessionStore) {
+    memoryMetrics = m;
+    return;
+  }
+  try {
+    await sessionStore.set({ [METRICS_KEY]: m });
+  } catch (e) {}
+}
+
+let metricsQueue = Promise.resolve();
+function updateMetrics(fn) {
+  const run = metricsQueue.then(async () => {
+    const m = await loadMetrics();
+    const res = fn(m);
+    await saveMetrics(m);
+    return res;
+  });
+  metricsQueue = run.catch(() => {});
+  return run;
+}
+
+// Reads wait for queued writes, so the popup never sees a stale count.
+function readMetrics() {
+  return metricsQueue.then(loadMetrics);
+}
+
+function sanitizeCounts(raw) {
+  const out = emptyCounts();
+  if (!raw || typeof raw !== "object") return out;
+  for (const k of METRIC_KINDS) {
+    const v = raw[k];
+    if (Number.isInteger(v) && v > 0) out[k] = Math.min(v, MAX_METRIC_STEP);
+  }
+  return out;
+}
+
+const pageTotal = (c) => METRIC_KINDS.reduce((n, k) => n + (c[k] || 0), 0);
+
+function setBadge(tabId, counts) {
+  try {
+    const n = counts ? pageTotal(counts) : 0;
+    chrome.action.setBadgeText({ tabId, text: n ? String(Math.min(n, 999)) : "" });
+    if (n) chrome.action.setBadgeBackgroundColor({ tabId, color: "#7a2e2e" });
+  } catch (e) {}
+}
+
+function recordMetrics(tabId, counts) {
+  return updateMetrics((m) => {
+    const tab = (m.tabs[tabId] = m.tabs[tabId] || emptyCounts());
+    for (const k of METRIC_KINDS) {
+      tab[k] += counts[k];
+      m.session[k] += counts[k];
+    }
+    return tab;
+  }).then((tab) => setBadge(tabId, tab));
+}
+
+function resetTabMetrics(tabId) {
+  setBadge(tabId, null);
+  return updateMetrics((m) => {
+    delete m.tabs[tabId];
+  });
+}
+
+async function blockedSiteCount() {
+  if (!dnrSupported()) return 0;
+  try {
+    return new Set((await dnr.getSessionRules()).map(ruleHost).filter(Boolean)).size;
+  } catch (e) {
+    return 0;
+  }
+}
+
+try {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    updateMetrics((m) => {
+      delete m.tabs[tabId];
+    });
+  });
+} catch (e) {}
+
 function hideInTab(tabId) {
   try {
     chrome.tabs.sendMessage(tabId, { type: "ncp:hide-banner" }, () => {
@@ -170,12 +288,27 @@ const POPUP_HANDLERS = {
     if (!host) return { ok: false, supported: dnrSupported(), error: "invalid host" };
     return removeBlock(host);
   },
+  async "ncp:metrics"(msg) {
+    const m = await readMetrics();
+    const page = Number.isInteger(msg.tabId) && m.tabs[msg.tabId] ? m.tabs[msg.tabId] : emptyCounts();
+    return { page, session: m.session, blockedSites: await blockedSiteCount() };
+  },
 };
 
 const CONTENT_HANDLERS = {
   async "ncp:status"(msg, sender) {
+    // Sent once when a page starts loading; the top frame's starts a new page.
+    if (sender.frameId === 0) await resetTabMetrics(sender.tab.id);
     const host = senderTopHost(sender);
     return { blocked: await isBlocked(host), supported: dnrSupported() };
+  },
+  // A frame reports what it verifiably denied (any frame: consent dialogs
+  // often live in iframes). Counted against the sender's own tab only.
+  async "ncp:metric"(msg, sender) {
+    const counts = sanitizeCounts(msg.counts);
+    if (!pageTotal(counts)) return { ok: false };
+    await recordMetrics(sender.tab.id, counts);
+    return { ok: true };
   },
   // Atomically "may I ask the user on this site?" + "I am asking now".
   async "ncp:claimPrompt"(msg, sender) {
@@ -211,5 +344,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { validHost, hostFromUrl, blockRules, RESOURCE_TYPES };
+  module.exports = { validHost, hostFromUrl, blockRules, RESOURCE_TYPES, METRIC_KINDS };
 }

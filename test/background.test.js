@@ -16,9 +16,11 @@ const FIREFOX_TYPES = new Set([
   "csp_report", "imageset", "web_manifest", "speculative", "other",
 ]);
 
-function loadBackground(dnrState) {
+function loadBackground(dnrState, sessionState) {
   let listener = null;
   const sentToTabs = [];
+  const badges = {};
+  const session = sessionState || { data: {} };
   global.chrome = {
     runtime: {
       id: EXT_ID,
@@ -30,6 +32,25 @@ function loadBackground(dnrState) {
       sendMessage: (tabId, msg, cb) => {
         sentToTabs.push({ tabId, msg });
         if (cb) cb();
+      },
+      onRemoved: { addListener: (fn) => (session.onRemoved = fn) },
+    },
+    action: {
+      setBadgeText: ({ tabId, text }) => (badges[tabId] = text),
+      setBadgeBackgroundColor: () => {},
+    },
+    storage: {
+      // Memory-only, like the real storage.session.
+      session: {
+        async get(key) {
+          await tick();
+          return key in session.data ? { [key]: JSON.parse(JSON.stringify(session.data[key])) } : {};
+        },
+        async set(obj) {
+          await tick();
+          Object.assign(session.data, JSON.parse(JSON.stringify(obj)));
+        },
+        setAccessLevel: async () => {},
       },
     },
     declarativeNetRequest: {
@@ -53,6 +74,8 @@ function loadBackground(dnrState) {
   require(modPath);
   return {
     sentToTabs,
+    badges,
+    session,
     send(msg, sender) {
       return new Promise((resolve) => {
         const async = listener(msg, sender, resolve);
@@ -165,6 +188,64 @@ async function main() {
       for (const t of r.condition.resourceTypes) assert.ok(FIREFOX_TYPES.has(t), "resource type unsupported by Firefox: " + t);
       assert.ok(r.condition.resourceTypes.includes("main_frame"));
     }
+  }
+
+  // --- metrics: per tab + session, verified kinds only, survive restarts ---
+  {
+    const dnr = { rules: [] };
+    const session = { data: {} };
+    const bg = loadBackground(dnr, session);
+    const tab9 = { id: EXT_ID, tab: { id: 9, url: "https://shop.example/" }, frameId: 0, url: "https://shop.example/" };
+    const tab9frame = { ...tab9, frameId: 2, url: "https://cmp.vendor.example/x" };
+
+    await bg.send({ type: "ncp:status" }, topFrame); // tab 7 page start
+    await Promise.all([
+      bg.send({ type: "ncp:metric", counts: { rejected: 1, li: 3, optional: 5 } }, topFrame),
+      bg.send({ type: "ncp:metric", counts: { hidden: 1 } }, subFrame), // iframe counts for its tab
+      bg.send({ type: "ncp:metric", counts: { rejected: 1 } }, tab9frame),
+    ]);
+    let m = await bg.send({ type: "ncp:metrics", tabId: 7 }, popup);
+    assert.deepStrictEqual(m.page, { rejected: 1, li: 3, optional: 5, hidden: 1 });
+    assert.deepStrictEqual(m.session, { rejected: 2, li: 3, optional: 5, hidden: 1 });
+    assert.strictEqual(bg.badges[7], "10", "badge shows what was denied on the page");
+    assert.strictEqual(bg.badges[9], "1");
+
+    // Invalid or oversized reports are dropped or capped.
+    for (const counts of [null, "x", { rejected: -4 }, { li: 1.5 }, { cookies: 99 }, { rejected: "7" }]) {
+      assert.strictEqual((await bg.send({ type: "ncp:metric", counts }, topFrame)).ok, false, JSON.stringify(counts));
+    }
+    await bg.send({ type: "ncp:metric", counts: { optional: 1e9 } }, topFrame);
+    m = await bg.send({ type: "ncp:metrics", tabId: 7 }, popup);
+    assert.strictEqual(m.page.optional, 5 + 100, "per-message step is capped");
+
+    // A new page in tab 7 resets the page counts, not the session totals.
+    await bg.send({ type: "ncp:status" }, topFrame);
+    m = await bg.send({ type: "ncp:metrics", tabId: 7 }, popup);
+    assert.deepStrictEqual(m.page, { rejected: 0, li: 0, optional: 0, hidden: 0 });
+    assert.strictEqual(m.session.li, 3);
+    assert.strictEqual(bg.badges[7], "");
+    // ...but a sub-frame loading does not.
+    await bg.send({ type: "ncp:metric", counts: { li: 2 } }, topFrame);
+    await bg.send({ type: "ncp:status" }, subFrame);
+    assert.strictEqual((await bg.send({ type: "ncp:metrics", tabId: 7 }, popup)).page.li, 2);
+
+    // Background restart: totals survive (storage.session), blocked sites come from DNR rules.
+    const bg2 = loadBackground(dnr, session);
+    await bg2.send({ type: "ncp:block", host: "a.example" }, popup);
+    m = await bg2.send({ type: "ncp:metrics", tabId: 9 }, popup);
+    assert.strictEqual(m.session.rejected, 2);
+    assert.strictEqual(m.page.rejected, 1);
+    assert.strictEqual(m.blockedSites, 1);
+
+    // Closing a tab drops its page counts.
+    await session.onRemoved(9);
+    await tick();
+    m = await bg2.send({ type: "ncp:metrics", tabId: 9 }, popup);
+    assert.strictEqual(m.page.rejected, 0);
+
+    // Only the popup may read metrics; nothing site-identifying is stored.
+    assert.strictEqual(await bg2.send({ type: "ncp:metrics", tabId: 7 }, topFrame), undefined);
+    assert.ok(!/example/.test(JSON.stringify(session.data)), "no site names in session storage");
   }
 
   console.log("background.test.js: all assertions passed");

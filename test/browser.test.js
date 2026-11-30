@@ -245,6 +245,13 @@ async function main() {
       return new Promise((r) => chrome.tabs.sendMessage(tab.id, { type: "ncp:frame-status" }, { frameId: 0 }, r));
     }, url);
 
+  const tabMetrics = (url) =>
+    extPage.evaluate(async (url) => {
+      const tab = (await chrome.tabs.query({})).find((t) => t.url === url);
+      const m = await chrome.runtime.sendMessage({ type: "ncp:metrics", tabId: tab.id });
+      return { ...m, badge: await chrome.action.getBadgeText({ tabId: tab.id }) };
+    }, url);
+
   const open = async (url, waitMs) => {
     const pg = await ctx.newPage();
     await pg.goto(url);
@@ -258,6 +265,9 @@ async function main() {
       assert.deepStrictEqual(await pg.evaluate(() => __clicks), ["reject"]);
       const st = await frameStatus(`${A}/reject`);
       assert.strictEqual(st.rejected, true, "rejection must be verified once the banner is gone");
+      const m = await tabMetrics(`${A}/reject`);
+      assert.deepStrictEqual(m.page, { rejected: 1, li: 0, optional: 0, hidden: 0 });
+      assert.strictEqual(m.badge, "1");
       await pg.close();
     },
 
@@ -281,6 +291,9 @@ async function main() {
       const clicks = await pg.evaluate(() => __clicks);
       assert.strictEqual(clicks.filter((c) => c === "save").length, 1, "save clicked exactly once: " + clicks);
       assert.ok(!clicks.includes("accept") && !clicks.includes("accept2"), "accept must never be clicked");
+      const m = await tabMetrics(`${A}/toggles`);
+      assert.deepStrictEqual(m.page, { rejected: 1, li: 1, optional: 3, hidden: 0 }, "LI + marketing/device/analytics");
+      assert.strictEqual(m.badge, "5");
       await pg.close();
     },
 
@@ -290,6 +303,9 @@ async function main() {
       assert.strictEqual(r.saved, undefined, "must not save with legitimate interest still ON");
       assert.strictEqual(r.li, true);
       assert.ok(!r.clicks.includes("accept") && !r.clicks.includes("accept2"));
+      const m = await tabMetrics(`${A}/toggles-stuck`);
+      assert.deepStrictEqual(m.page, { rejected: 0, li: 0, optional: 0, hidden: 0 }, "nothing saved, nothing counted");
+      assert.strictEqual(m.badge, "");
       await pg.close();
     },
 
@@ -297,6 +313,7 @@ async function main() {
       const pg = await open(`${A}/false-positives`, 3500);
       const r = await pg.evaluate(() => ({ clicks: __clicks, orders: window.__orders, ads: ads.checked, href: location.href }));
       assert.deepStrictEqual(r.clicks, [], "nothing may be clicked: " + r.clicks);
+      assert.strictEqual((await tabMetrics(`${A}/false-positives`)).badge, "");
       assert.strictEqual(r.orders, undefined);
       assert.strictEqual(r.ads, true);
       assert.strictEqual(r.href, `${A}/false-positives`);
@@ -351,6 +368,7 @@ async function main() {
       await pg.mouse.click(pos.x, pos.y);
       await sleep(500);
       assert.strictEqual(await pg.evaluate(() => getComputedStyle(banner).display), "none", "banner hidden");
+      assert.strictEqual((await tabMetrics(url)).page.hidden, 1);
 
       // Now blocked for localhost: existing cookies are not sent, new ones not set,
       // and third-party responses on this site cannot set cookies either.
@@ -376,6 +394,27 @@ async function main() {
       assert.ok(after.includes("first") && after.includes("tp"), "cookies flow again: " + after);
       await pg.close();
     },
+  };
+
+  scenarios["popup shows page and session metrics"] = async () => {
+    const pg = await open(`${A}/toggles`, 3500);
+    const popupPage = await ctx.newPage();
+    await popupPage.setViewportSize({ width: 340, height: 600 });
+    await popupPage.goto(`chrome-extension://${extId}/src/popup.html`);
+    await sleep(500);
+    const read = (id) =>
+      popupPage.evaluate((id) => {
+        const dts = [...document.querySelectorAll(`#${id} dt`)].map((e) => e.textContent);
+        const dds = [...document.querySelectorAll(`#${id} dd`)].map((e) => Number(e.textContent));
+        return Object.fromEntries(dts.map((t, i) => [t, dds[i]]));
+      }, id);
+    const sessionRows = await read("sessionMetrics");
+    assert.ok(sessionRows["Cookie banners rejected"] >= 2, JSON.stringify(sessionRows));
+    assert.ok(sessionRows["Legitimate-interest toggles switched off"] >= 1, JSON.stringify(sessionRows));
+    assert.ok("Sites with cookies blocked" in sessionRows);
+    if (process.env.NCP_SCREENSHOT) await popupPage.screenshot({ path: process.env.NCP_SCREENSHOT, fullPage: true });
+    await popupPage.close();
+    await pg.close();
   };
 
   let failed = 0;

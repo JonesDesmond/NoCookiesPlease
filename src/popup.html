@@ -14,7 +14,14 @@
       <button id="toggleBlock" type="button">Block cookies on this site (until browser closes)</button>
     </div>
     <p id="note" class="note"></p>
-    <p class="privacy">Blocking stops cookies being sent or set over the network for this site and anything it loads. Scripts on the page can still keep data in the page itself. Fully local: nothing is stored, sent, or shared. Blocking is session-only.</p>
+    <section class="metrics" aria-label="What was denied">
+      <h2>Denied on this page</h2>
+      <dl id="pageMetrics"></dl>
+      <h2>This browser session</h2>
+      <dl id="sessionMetrics"></dl>
+      <p class="hint">Counts what NoCookiesPlease confirmed it rejected or switched off. Individual cookies can't be counted: rejecting a banner stops them before they exist. Kept in memory only; cleared when the browser closes.</p>
+    </section>
+    <p class="privacy">Blocking stops cookies being sent or set over the network for this site and anything it loads. Scripts on the page can still keep data in the page itself. Fully local: nothing is saved to disk, sent, or shared. Blocking is session-only.</p>
     <script src="popup.js"></script>
   </body>
 </html>

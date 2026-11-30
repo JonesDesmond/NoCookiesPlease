@@ -8,6 +8,7 @@
   const FILLER = new Set(L.FILLER);
   const MAX_BUTTON_LABEL = 60; // normalized chars; longer "buttons" are not consent buttons
   const MAX_CONTEXT_PIECE = 80; // longer sibling text is a description, not a heading
+  const TOGGLE_SEL = "input[type='checkbox'], [role='switch'], [role='checkbox'], [aria-pressed]";
 
   function normalizeText(s) {
     return L.normalize(s);
@@ -149,11 +150,21 @@
     return attr(el, "role") === "button";
   }
 
-  // Short, non-button text next to the toggle, closest level first.
+  function holdsOtherToggles(node, el) {
+    try {
+      for (const t of node.querySelectorAll(TOGGLE_SEL)) if (t !== el) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  // Short, non-button text next to the toggle, closest level first. Stops at
+  // the first container that holds other toggles: from there on, the text
+  // belongs to the neighbouring rows (e.g. "Strictly necessary"), not to us.
   function contextLevels(el) {
     const levels = [];
     let node = el.parentElement;
     for (let i = 0; i < 3 && node; i++) {
+      if (holdsOtherToggles(node, el)) break;
       const parts = [];
       try {
         for (const n of node.childNodes || []) {
@@ -211,6 +222,7 @@
   }
 
   const api = {
+    TOGGLE_SEL,
     normalizeText,
     matchesButtonLabel,
     isRejectAll,

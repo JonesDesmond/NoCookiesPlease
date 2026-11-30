@@ -11,7 +11,7 @@
   const HOST = location.hostname;
 
   const BTN_SEL = "button, [role='button'], a, input[type='submit'], input[type='button']";
-  const TOGGLE_SEL = "input[type='checkbox'], [role='switch'], [role='checkbox'], [aria-pressed]";
+  const TOGGLE_SEL = M.TOGGLE_SEL;
   const CMP_ROOT_SEL = L.CMP_ROOTS.join(", ");
   const SPECIFIC_REJECT_SEL = L.SPECIFIC_REJECT.join(", ");
   const COOKIEISH_ATTR = /cookie|consent|gdpr|\bcmp\b/i;
@@ -42,6 +42,7 @@
   };
 
   let clickLog = new WeakMap(); // element -> { n, at }
+  const switchedByUs = new WeakSet(); // toggles this script switched off
 
   // ---------- DOM helpers (shadow-DOM aware) ----------
 
@@ -255,9 +256,14 @@
 
   // ---------- actions ----------
 
-  function markPending(el, banner) {
+  // counts: what this action denies, reported only once it is verified.
+  function markPending(el, banner, counts) {
     state.handled = true;
-    state.pending = { el, banner, at: Date.now() };
+    state.pending = { el, banner, at: Date.now(), counts };
+  }
+
+  function reportMetric(counts) {
+    sendMsg({ type: "ncp:metric", counts });
   }
 
   function tryRejectSpecific(cache) {
@@ -265,7 +271,7 @@
       if (M.isConsentGranting(el) && !M.buttonMatches(el, L.REJECT_ALL)) continue;
       if (!canClickButton(el)) continue;
       clickOnce(el);
-      markPending(el, containerFor(el, cache) || el);
+      markPending(el, containerFor(el, cache) || el, { rejected: 1 });
       return true;
     }
     return false;
@@ -276,7 +282,7 @@
       for (const b of deepQueryAll(BTN_SEL, banner)) {
         if (!M.buttonMatches(b, L.REJECT_ALL) || !canClickButton(b)) continue;
         clickOnce(b);
-        markPending(b, banner);
+        markPending(b, banner, { rejected: 1 });
         return true;
       }
     }
@@ -294,17 +300,32 @@
       if (M.classifyToggle(t) === "necessary") continue;
       total++;
       if (!M.toggleIsOn(t)) continue;
-      if (underClickCaps(t)) clickOnce(t);
+      if (underClickCaps(t)) {
+        clickOnce(t);
+        switchedByUs.add(t);
+      }
       if (M.toggleIsOn(t)) stillOn++;
     }
     return { total, allOff: total > 0 && stillOn === 0 };
   }
 
+  // What saving this banner denies: the toggles we switched off ourselves.
+  function savedCounts(banner) {
+    const counts = { rejected: 1, li: 0, optional: 0 };
+    for (const t of deepQueryAll(TOGGLE_SEL, banner)) {
+      if (!switchedByUs.has(t) || M.toggleIsOn(t)) continue;
+      if (M.classifyToggle(t) === "li") counts.li++;
+      else counts.optional++;
+    }
+    return counts;
+  }
+
   function trySave(banner) {
     for (const b of deepQueryAll(BTN_SEL, banner)) {
       if (!M.buttonMatches(b, L.SAVE) || !canClickButton(b)) continue;
+      const counts = savedCounts(banner);
       clickOnce(b);
-      markPending(b, banner);
+      markPending(b, banner, counts);
       return true;
     }
     return false;
@@ -331,6 +352,7 @@
     if (!p.banner.isConnected || !visible(p.el)) {
       state.rejected = true;
       state.pending = null;
+      reportMetric(p.counts);
       return true;
     }
     if (Date.now() - p.at < VERIFY_WINDOW_MS) return true;
@@ -340,13 +362,16 @@
 
   const hiddenBanners = new WeakSet();
   function hideBanners(banners) {
+    let n = 0;
     for (const banner of banners) {
       if (hiddenBanners.has(banner)) continue;
       try {
         banner.style.setProperty("display", "none", "important");
         hiddenBanners.add(banner);
+        n++;
       } catch (e) {}
     }
+    if (n) reportMetric({ hidden: n });
   }
 
   // ---------- hide mode ----------
@@ -431,7 +456,7 @@
     const p = document.createElement("p");
     p.textContent =
       "No “reject all” option was found on " + HOST +
-      ". What should happen? (applies until the browser closes; nothing is stored)";
+      ". What should happen? (applies until the browser closes; nothing is saved)";
     card.appendChild(p);
 
     const row = document.createElement("div");
@@ -460,7 +485,7 @@
 
     const note = document.createElement("div");
     note.className = "ncp-note";
-    note.textContent = "Fully local — no data is stored or sent anywhere.";
+    note.textContent = "Fully local — nothing is saved to disk or sent anywhere.";
     card.appendChild(note);
 
     root.appendChild(card);

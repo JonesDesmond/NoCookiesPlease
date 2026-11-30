@@ -2,7 +2,7 @@
 
 A browser extension (Chrome, Edge, Firefox, Safari) that automatically **rejects cookie-consent banners** on every website and switches off every optional category — explicitly including **"legitimate interest"** toggles — whenever a site only offers a preferences panel.
 
-**Fully local.** The extension never stores, sends, or shares any data: no `storage` permission, no network requests, no analytics, no remote code. Everything is computed in memory on your PC. Any per-site decision you make (e.g. "block cookies on this site") is kept only in *session-scoped* browser rules that are wiped when the browser closes.
+**Fully local.** The extension never saves data to disk, sends, or shares it: no network requests, no analytics, no remote code. Everything is computed in memory on your PC. Any per-site decision you make (e.g. "block cookies on this site") is kept only in *session-scoped* browser rules, and the "denied" counters live in memory-only session storage; both are wiped when the browser closes.
 
 ## How it works
 
@@ -23,6 +23,18 @@ Auto-clicking runs on every site, including ones you are logged into, so it is d
 - Exactly one click per action, at most two clicks per element and 15 per page. Success is only reported once the banner actually disappears.
 
 The toolbar popup shows the status of the current page and offers "Reject cookies on this page now" plus the session-only per-site cookie block.
+
+### Metrics
+
+The toolbar icon shows a badge with how many things were denied on the current page, and the popup breaks it down for **this page** and **this browser session**:
+
+- cookie banners rejected,
+- legitimate-interest toggles switched off,
+- other optional purposes switched off,
+- banners hidden,
+- sites with cookies blocked.
+
+Only verified actions count: toggles count only if the Save that followed actually closed the banner, and a rejection counts only once the banner is gone. Individual cookies are not counted because they cannot be: rejecting a banner prevents them from ever being created. Counters live in memory-only session storage and reset when the browser closes.
 
 ## Install
 
@@ -57,7 +69,7 @@ Then open `safari/NoCookiesPlease.xcodeproj` in Xcode, set your Apple Developer 
 
 ## Privacy guarantees
 
-- No `storage` permission is requested or used; nothing is written to disk by the extension.
+- Nothing is written to disk. The `storage` permission is used only for `storage.session`, which browsers keep in memory and clear when they close. It holds the "denied" counters (numbers and tab ids, never site names); disk-backed storage (`storage.local`/`sync`, `localStorage`, IndexedDB) is never used (enforced by `test/manifest.test.js`).
 - No network requests are made by the extension at all (checked statically by `test/manifest.test.js` and at runtime by `test/browser.test.js`).
 - Web pages cannot drive the extension: content scripts can only act on the site of their own tab (the background takes the site from the browser, never from the message), only the toolbar popup can block/unblock a site, and the in-page card ignores clicks that do not come from the user.
 - Per-site prompts and cookie blocks live only in memory / session rules and disappear when the browser closes.
@@ -90,7 +102,7 @@ python3 tools/gen_icons.py
 ## Layout
 
 ```
-manifest.json          MV3 manifest (no storage, no remote URLs)
+manifest.json          MV3 manifest (no disk storage, no remote URLs)
 src/labels.js          CMP selectors + label lists (EN/DE/FR/ES/IT/NL/EL), normalized
 src/matcher.js         pure matching helpers (reject/save/settings/necessary/optional/legitimate-interest)
 src/content.js         banner scanner + auto-clicker + per-site prompt (shadow-DOM aware)

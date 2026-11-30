@@ -10,6 +10,9 @@ const blockBtn = document.getElementById("toggleBlock");
 const grantBtn = document.getElementById("grantAccess");
 const ALL_SITES = { origins: ["<all_urls>"] };
 
+const pageMetricsEl = document.getElementById("pageMetrics");
+const sessionMetricsEl = document.getElementById("sessionMetrics");
+
 let currentTab = null;
 let currentHost = "";
 
@@ -39,8 +42,38 @@ function queryTopFrame(tabId) {
   });
 }
 
+const METRIC_ROWS = [
+  ["rejected", "Cookie banners rejected"],
+  ["li", "Legitimate-interest toggles switched off"],
+  ["optional", "Other optional purposes switched off"],
+  ["hidden", "Banners hidden"],
+];
+
+function renderCounts(el, counts, extraRows) {
+  el.textContent = "";
+  const rows = METRIC_ROWS.map(([k, label]) => [label, (counts && counts[k]) || 0]).concat(extraRows || []);
+  for (const [label, value] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = String(value);
+    if (!value) dd.className = "zero";
+    el.append(dt, dd);
+  }
+}
+
+async function renderMetrics() {
+  const m = await sendToBackground({ type: "ncp:metrics", tabId: currentTab ? currentTab.id : undefined });
+  renderCounts(pageMetricsEl, m.page);
+  renderCounts(sessionMetricsEl, m.session, [["Sites with cookies blocked", m.blockedSites || 0]]);
+}
+
 async function refresh() {
-  if (!currentTab || !currentHost) return;
+  renderMetrics();
+  if (!currentTab || !currentHost) {
+    statusEl.textContent = "Not active on this page (browser-internal page?).";
+    return;
+  }
   const bg = await sendToBackground({ type: "ncp:status", host: currentHost });
   const frame = await queryTopFrame(currentTab.id);
 
@@ -100,6 +133,7 @@ async function init() {
     currentTab = null;
   }
   if (!currentTab || !currentTab.url) {
+    renderMetrics();
     siteEl.textContent = "(unknown page)";
     statusEl.textContent = "Cannot inspect this tab.";
     return;

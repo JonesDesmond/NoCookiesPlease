@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "NoCookiesPlease",
   "version": "1.0.0",
-  "description": "Automatically rejects cookie-consent banners and 'legitimate interest' toggles on every website. Fully local: no data is stored, sent, or shared.",
+  "description": "Automatically rejects cookie-consent banners and 'legitimate interest' toggles on every website. Fully local: nothing is saved to disk, sent, or shared.",
   "minimum_chrome_version": "121",
   "icons": {
     "16": "icons/icon-16.png",
@@ -24,7 +24,7 @@
     "service_worker": "src/background.js",
     "scripts": ["src/background.js"]
   },
-  "permissions": ["declarativeNetRequest"],
+  "permissions": ["declarativeNetRequest", "storage"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [
     {
