@@ -8,6 +8,8 @@ const noteEl = document.getElementById("note");
 const rejectBtn = document.getElementById("rejectNow");
 const blockBtn = document.getElementById("toggleBlock");
 const grantBtn = document.getElementById("grantAccess");
+const pickBtn = document.getElementById("pickBanner");
+const resetBtn = document.getElementById("resetSite");
 const ALL_SITES = { origins: ["<all_urls>"] };
 
 const pageMetricsEl = document.getElementById("pageMetrics");
@@ -72,6 +74,7 @@ async function refresh() {
   renderMetrics();
   if (!currentTab || !currentHost) {
     statusEl.textContent = "Not active on this page (browser-internal page?).";
+    for (const b of [rejectBtn, blockBtn, pickBtn]) b.disabled = true;
     return;
   }
   const bg = await sendToBackground({ type: "ncp:status", host: currentHost });
@@ -89,6 +92,9 @@ async function refresh() {
     if (bg.blocked) parts.push("cookies blocked for this site (session)");
     statusEl.textContent = parts.join(" · ");
   }
+
+  resetBtn.hidden = !(bg.hidden || bg.picks);
+  pickBtn.disabled = !frame;
 
   if (bg.blocked) {
     blockBtn.textContent = "Unblock cookies on this site";
@@ -168,6 +174,25 @@ blockBtn.addEventListener("click", async () => {
   if (res && res.ok === false) {
     noteEl.textContent = "Cookie-header blocking failed here: " + (res.error || "not supported in this browser") + ". Banner hiding still works.";
   }
+  await refresh();
+});
+
+// For banners the extension does not recognize: the page shows a picker,
+// the user clicks the banner, and it is hidden on this site for the session.
+pickBtn.addEventListener("click", () => {
+  if (!currentTab) return;
+  try {
+    chrome.tabs.sendMessage(currentTab.id, { type: "ncp:pick" }, { frameId: 0 }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {}
+  window.close();
+});
+
+resetBtn.addEventListener("click", async () => {
+  if (!currentHost) return;
+  await sendToBackground({ type: "ncp:resetSite", host: currentHost });
+  noteEl.textContent = "Banners on this site will show again after a reload.";
   await refresh();
 });
 

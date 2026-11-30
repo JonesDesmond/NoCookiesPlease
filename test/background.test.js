@@ -248,6 +248,54 @@ async function main() {
     assert.ok(!/example/.test(JSON.stringify(session.data)), "no site names in session storage");
   }
 
+  // --- iframe banners, remembered hides, picked banners ---
+  {
+    const dnr = { rules: [] };
+    const session = { data: {} };
+    const bg = loadBackground(dnr, session);
+
+    // A consent iframe asks; the card is shown in the tab's TOP frame, once per site.
+    assert.ok((await bg.send({ type: "ncp:frameBanner" }, subFrame)).ok);
+    await bg.send({ type: "ncp:frameBanner" }, subFrame);
+    const shows = bg.sentToTabs.filter((m) => m.msg.type === "ncp:show-prompt");
+    assert.strictEqual(shows.length, 1, "prompt once per site");
+    assert.strictEqual(shows[0].tabId, 7);
+    // The top frame cannot pretend to be an iframe banner.
+    assert.strictEqual((await bg.send({ type: "ncp:frameBanner" }, topFrame)).ok, false);
+
+    // "Hide": remembered for the site; every frame learns it, the top frame
+    // also gets the consent iframe's origin so it can remove the iframe.
+    await bg.send({ type: "ncp:decision", action: "hide" }, topFrame);
+    const hideMsg = bg.sentToTabs.filter((m) => m.msg.type === "ncp:hide-banner").pop();
+    assert.deepStrictEqual(hideMsg.msg.frameOrigins, ["https://cmp.vendor.example"]);
+    let st = await bg.send({ type: "ncp:status" }, topFrame);
+    assert.strictEqual(st.hidden, true);
+    assert.deepStrictEqual(st.frameOrigins, ["https://cmp.vendor.example"]);
+    st = await bg.send({ type: "ncp:status" }, subFrame);
+    assert.strictEqual(st.hidden, true, "sub-frames hide too");
+    assert.deepStrictEqual(st.frameOrigins, [], "only the top frame learns origins");
+
+    // Picked banners: top frame only, validated, capped, per site.
+    for (const bad of ["", "body", " html ", "div { color: red }", "<script>", "a".repeat(301), 42]) {
+      assert.strictEqual((await bg.send({ type: "ncp:rememberHide", selector: bad }, topFrame)).ok, false, JSON.stringify(bad));
+    }
+    assert.strictEqual((await bg.send({ type: "ncp:rememberHide", selector: "#x" }, subFrame)).ok, false);
+    for (let i = 0; i < 25; i++) await bg.send({ type: "ncp:rememberHide", selector: "div:nth-of-type(" + i + ")" }, topFrame);
+    st = await bg.send({ type: "ncp:status" }, topFrame);
+    assert.strictEqual(st.picks.length, 20, "capped per site");
+    assert.strictEqual((await bg.send({ type: "ncp:status" }, subFrame)).picks.length, 0);
+
+    // Survives a background restart (storage.session), and only the popup can reset it.
+    const bg2 = loadBackground(dnr, session);
+    assert.strictEqual((await bg2.send({ type: "ncp:status", host: "news.example" }, popup)).picks, 20);
+    assert.strictEqual(await bg2.send({ type: "ncp:resetSite", host: "news.example" }, topFrame), undefined);
+    assert.ok((await bg2.send({ type: "ncp:resetSite", host: "news.example" }, popup)).ok);
+    st = await bg2.send({ type: "ncp:status" }, topFrame);
+    assert.deepStrictEqual([st.hidden, st.picks.length], [false, 0]);
+    // ...and after a reset the site may be asked about again.
+    assert.strictEqual((await bg2.send({ type: "ncp:claimPrompt" }, topFrame)).prompt, true);
+  }
+
   console.log("background.test.js: all assertions passed");
 }
 

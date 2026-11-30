@@ -26,7 +26,10 @@
   const RECLICK_GAP_MS = 1500;
   const VERIFY_WINDOW_MS = 3000;
   const SETTINGS_ATTEMPTS = 2;
-  const MUTATION_THROTTLE_MS = 250;
+  const MUTATION_THROTTLE_MS = 400;
+  const MAX_LATE_RESTARTS = 5; // re-scans triggered by banners appearing later
+  const MIN_FRAME_PROMPT_SIZE = [250, 150]; // ignore tiny iframes (ads, widgets)
+  const BACKDROP_ATTR = /backdrop|overlay|dimmer|modal-bg|mask|shade|scrim|dark-filter/i;
 
   const state = {
     handled: false, // a reject/save click was made
@@ -39,7 +42,13 @@
     clicks: 0,
     settingsClicks: 0,
     pending: null, // { el, banner, at } awaiting verification
+    bannerSeenAt: 0, // when an unresolved banner was first seen
+    lateRestarts: 0,
+    frameOrigins: new Set(), // origins of iframes that showed a consent banner on this site
+    picks: [], // selectors of banners the user picked to hide on this site
   };
+
+  const ownHosts = new WeakSet(); // our own prompt/picker elements
 
   let clickLog = new WeakMap(); // element -> { n, at }
   const switchedByUs = new WeakSet(); // toggles this script switched off
@@ -160,9 +169,7 @@
 
   // ---------- banner discovery ----------
 
-  function isCookieText(t) {
-    return M.isLegitimateInterest(t) || (" " + M.normalizeText(t)).includes(" cookie");
-  }
+  const isCookieText = (t) => M.isCookieText(t);
 
   function isOverlayLike(el) {
     if (el.tagName === "DIALOG") return true;
@@ -242,7 +249,7 @@
     for (const b of deepQueryAll(BTN_SEL)) {
       if (!M.isButtonishEl(b)) continue;
       if ((b.textContent || "").length > 200) continue;
-      if (!isConsentButton(b)) continue;
+      if (!M.mightBeConsentButton(b) || !isConsentButton(b)) continue;
       const c = containerFor(b, cache);
       if (c) found.add(c);
     }
@@ -361,38 +368,197 @@
   }
 
   const hiddenBanners = new WeakSet();
+  function hideEl(el) {
+    if (hiddenBanners.has(el) || ownHosts.has(el)) return false;
+    try {
+      el.style.setProperty("display", "none", "important");
+      hiddenBanners.add(el);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function hideBanners(banners) {
     let n = 0;
-    for (const banner of banners) {
-      if (hiddenBanners.has(banner)) continue;
-      try {
-        banner.style.setProperty("display", "none", "important");
-        hiddenBanners.add(banner);
-        n++;
-      } catch (e) {}
+    for (const banner of banners) if (hideEl(banner)) n++;
+    if (n) {
+      reportMetric({ hidden: n });
+      restorePage();
     }
-    if (n) reportMetric({ hidden: n });
+  }
+
+  // ---------- after hiding: give the page back ----------
+  // Banners often lock scrolling (overflow:hidden or position:fixed on
+  // html/body), dim the page with a separate backdrop, or make the content
+  // inert. Only done in the top page, and only after we hid something.
+
+  function isBackdrop(el) {
+    if (ownHosts.has(el) || hiddenBanners.has(el)) return false;
+    const label = (el.id || "") + " " + (typeof el.className === "string" ? el.className : "");
+    if (!BACKDROP_ATTR.test(label)) return false;
+    if ((el.textContent || "").trim().length > 3) return false;
+    if (el.querySelector("a, button, input, select, textarea, iframe, video, canvas, img, svg")) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (cs.position !== "fixed" || cs.display === "none") return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= window.innerWidth * 0.9 && r.height >= window.innerHeight * 0.9;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function restorePage() {
+    if (!IS_TOP || !document.documentElement) return;
+    const de = document.documentElement;
+    const body = document.body;
+    const tall = Math.max(de.scrollHeight, body ? body.scrollHeight : 0) > window.innerHeight + 40;
+    for (const el of [de, body]) {
+      if (!el) continue;
+      let cs;
+      try {
+        cs = getComputedStyle(el);
+      } catch (e) {
+        continue;
+      }
+      if (tall && (cs.overflowY === "hidden" || cs.overflowY === "clip")) {
+        el.style.setProperty("overflow-y", "auto", "important");
+      }
+      if (el === body && tall && cs.position === "fixed") {
+        const top = parseInt(body.style.top, 10) || 0;
+        body.style.setProperty("position", "static", "important");
+        body.style.setProperty("top", "auto", "important");
+        if (top < 0) window.scrollTo(0, -top);
+      }
+    }
+    if (body) {
+      for (const c of body.children) if (c.hasAttribute("inert") && !ownHosts.has(c)) c.removeAttribute("inert");
+    }
+    for (const el of [...(body ? body.children : []), ...de.children]) if (isBackdrop(el)) hideEl(el);
+  }
+
+  // Consent dialogs in iframes: the frame hides its own content, the top page
+  // hides the iframe (and its overlay container) so no empty box remains.
+  function hideBannerFrames() {
+    if (!IS_TOP || !state.frameOrigins.size) return;
+    let n = 0;
+    for (const f of deepQueryAll("iframe")) {
+      let origin;
+      try {
+        origin = new URL(f.src, location.href).origin;
+      } catch (e) {
+        continue;
+      }
+      if (!state.frameOrigins.has(origin)) continue;
+      if (hideEl(overlayAncestorOf(f) || f)) n++;
+    }
+    if (n) restorePage();
+  }
+
+  // Outermost overlay-like container around el that holds little else.
+  function overlayAncestorOf(el) {
+    let best = null;
+    let node = el;
+    for (let i = 0; i < 6 && node; i++) {
+      node = parentAcross(node);
+      if (!node || node === document.body || node === document.documentElement) break;
+      if ((node.textContent || "").trim().length > 200) break;
+      if (isOverlayLike(node)) best = node;
+    }
+    return best;
+  }
+
+  // Banners the user picked with "Hide a banner", remembered for this site.
+  function applyPicks() {
+    if (!IS_TOP || !state.picks.length) return;
+    let n = 0;
+    for (const sel of state.picks) {
+      let els;
+      try {
+        els = document.querySelectorAll(sel);
+      } catch (e) {
+        continue;
+      }
+      for (const el of els) {
+        if (el === document.body || el === document.documentElement) continue;
+        if (hideEl(el)) n++;
+      }
+    }
+    if (n) {
+      reportMetric({ hidden: n });
+      restorePage();
+    }
   }
 
   // ---------- hide mode ----------
 
-  let observer = null;
-  let mutationTimer = 0;
   function enterHideMode() {
     state.hideMode = true;
     hideBanners(findBanners(new Map()));
+    hideBannerFrames();
+    applyPicks();
+    ensureObserver();
+  }
+
+  // ---------- watching the page after load ----------
+  // One throttled observer: keeps hide mode and picked banners applied, and
+  // restarts scanning when a banner shows up after the initial scan window.
+
+  let observer = null;
+  let flushTimer = 0;
+  const mutated = new Set();
+
+  function looksLikeNewBanner(node) {
+    if (!node.isConnected || node === document.body || node === document.documentElement || ownHosts.has(node)) return false;
+    try {
+      if (node.matches(CMP_ROOT_SEL)) return true;
+    } catch (e) {}
+    const raw = node.textContent || "";
+    if (!raw || raw.length > BANNER_TEXT_MAX * 2) return false;
+    return isCookieText(raw) || (M.isBannerText(raw) && (isOverlayLike(node) || hasCookieishAttrs(node)));
+  }
+
+  function flushMutations() {
+    flushTimer = 0;
+    const nodes = Array.from(mutated);
+    mutated.clear();
+    try {
+      if (state.hideMode) {
+        hideBanners(findBanners(new Map()));
+        hideBannerFrames();
+      }
+      applyPicks();
+      if (
+        !state.hideMode &&
+        !state.rejected &&
+        !loopTimer &&
+        state.lateRestarts < MAX_LATE_RESTARTS &&
+        nodes.some(looksLikeNewBanner)
+      ) {
+        state.lateRestarts++;
+        startLoop(SCAN_WINDOW_MS);
+      }
+    } catch (e) {}
+  }
+
+  function ensureObserver() {
     if (observer || !document.documentElement) return;
     try {
-      observer = new MutationObserver(() => {
-        if (mutationTimer) return;
-        mutationTimer = setTimeout(() => {
-          mutationTimer = 0;
-          try {
-            hideBanners(findBanners(new Map()));
-          } catch (e) {}
-        }, MUTATION_THROTTLE_MS);
+      observer = new MutationObserver((records) => {
+        for (const r of records) {
+          if (mutated.size >= 200) break;
+          if (r.target && r.target.nodeType === 1) mutated.add(r.target);
+          if (r.type === "childList") for (const n of r.addedNodes) if (n.nodeType === 1) mutated.add(n);
+        }
+        if (!flushTimer) flushTimer = setTimeout(flushMutations, MUTATION_THROTTLE_MS);
       });
-      observer.observe(document.documentElement, { childList: true, subtree: true });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "hidden", "open", "aria-hidden"],
+      });
     } catch (e) {}
   }
 
@@ -409,13 +575,21 @@
     }
   }
 
+  // Ask the user once a banner has stayed unresolved for PROMPT_DELAY_MS.
+  // Sub-frames (consent iframes) cannot show the card themselves: they ask
+  // the background to show it in the top page.
   function maybePrompt(banners) {
-    if (!IS_TOP || state.promptAsked || !banners.length || state.pending) return;
-    if (Date.now() - state.startedAt <= PROMPT_DELAY_MS) return;
-    state.promptAsked = true;
-    sendMsg({ type: "ncp:claimPrompt" }, (res) => {
-      if (res && res.prompt) showPrompt();
-    });
+    if (!banners.length || state.promptAsked || state.pending || !state.bannerSeenAt) return;
+    if (Date.now() - state.bannerSeenAt <= PROMPT_DELAY_MS) return;
+    if (IS_TOP) {
+      state.promptAsked = true;
+      sendMsg({ type: "ncp:claimPrompt" }, (res) => {
+        if (res && res.prompt) showPrompt();
+      });
+    } else if (window.innerWidth >= MIN_FRAME_PROMPT_SIZE[0] && window.innerHeight >= MIN_FRAME_PROMPT_SIZE[1]) {
+      state.promptAsked = true;
+      sendMsg({ type: "ncp:frameBanner" });
+    }
   }
 
   function showPrompt() {
@@ -424,6 +598,7 @@
 
     const hostEl = document.createElement("div");
     hostEl.id = "ncp-" + Math.random().toString(36).slice(2, 10);
+    ownHosts.add(hostEl);
     document.documentElement.appendChild(hostEl);
     // Closed: page scripts cannot reach into, restyle or press the card.
     const root = hostEl.attachShadow({ mode: "closed" });
@@ -456,7 +631,7 @@
     const p = document.createElement("p");
     p.textContent =
       "No “reject all” option was found on " + HOST +
-      ". What should happen? (applies until the browser closes; nothing is saved)";
+      ". What should happen? (applies to this site until the browser closes; nothing is saved to disk)";
     card.appendChild(p);
 
     const row = document.createElement("div");
@@ -491,6 +666,157 @@
     root.appendChild(card);
   }
 
+  // ---------- "Hide a banner" picker (started from the popup) ----------
+  // For banners the extension does not recognize: the user points at it and
+  // clicks. Only trusted (real) input is accepted, and page handlers do not
+  // see the clicks while picking.
+
+  // Stable-ish CSS path for re-hiding the same banner on later page loads.
+  function selectorFor(el) {
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1 && n !== document.documentElement; n = n.parentElement) {
+      if (n === document.body) {
+        parts.unshift("body");
+        break;
+      }
+      if (n.id && /^[A-Za-z][\w-]*$/.test(n.id) && !/\d{4,}/.test(n.id)) {
+        try {
+          if (document.querySelectorAll("#" + CSS.escape(n.id)).length === 1) {
+            parts.unshift("#" + CSS.escape(n.id));
+            break;
+          }
+        } catch (e) {}
+      }
+      let i = 1;
+      for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+      parts.unshift(n.tagName.toLowerCase() + ":nth-of-type(" + i + ")");
+    }
+    const sel = parts.join(" > ");
+    return sel && sel !== "body" && sel.length <= 300 ? sel : null;
+  }
+
+  function hidePicked(el) {
+    if (!el || el === document.body || el === document.documentElement) return;
+    if (!hideEl(el)) return;
+    reportMetric({ hidden: 1 });
+    restorePage();
+    const sel = selectorFor(el);
+    if (sel && !state.picks.includes(sel)) {
+      state.picks.push(sel);
+      sendMsg({ type: "ncp:rememberHide", selector: sel });
+    }
+  }
+
+  let picker = null;
+  function startPicker() {
+    if (picker || !IS_TOP || !document.documentElement) return;
+    const hostEl = document.createElement("div");
+    hostEl.id = "ncp-" + Math.random().toString(36).slice(2, 10);
+    hostEl.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none";
+    ownHosts.add(hostEl);
+    document.documentElement.appendChild(hostEl);
+    const root = hostEl.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent = [
+      ".box{position:fixed;pointer-events:none;border:2px solid #e0533d;background:rgba(224,83,61,.18);",
+      "border-radius:3px;display:none;box-sizing:border-box}",
+      ".bar{position:fixed;top:12px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 32px);",
+      "background:#1e1f24;color:#f1f1f1;font:13px/1.4 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;",
+      "padding:8px 12px;border-radius:8px;border:1px solid #3a3d46;box-shadow:0 6px 20px rgba(0,0,0,.4)}",
+    ].join("");
+    const box = document.createElement("div");
+    box.className = "box";
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.textContent = "Click the cookie banner to hide it · ↑ ↓ resize selection · Esc to cancel";
+    root.append(style, box, bar);
+
+    let chain = [];
+    let idx = 0;
+    const current = () => chain[idx] || null;
+    const draw = () => {
+      const el = current();
+      if (!el) {
+        box.style.display = "none";
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      Object.assign(box.style, {
+        display: "block",
+        left: r.left + "px",
+        top: r.top + "px",
+        width: r.width + "px",
+        height: r.height + "px",
+      });
+    };
+    const aim = (x, y) => {
+      const hit = document.elementFromPoint(x, y);
+      chain = [];
+      for (let n = hit; n && n !== document.body && n !== document.documentElement; n = parentAcross(n)) {
+        if (ownHosts.has(n)) {
+          chain = [];
+          break;
+        }
+        chain.push(n);
+      }
+      // Start at the closest overlay-like container (usually the banner itself).
+      idx = Math.max(0, chain.findIndex((n) => isOverlayLike(n)));
+      draw();
+    };
+
+    const swallow = (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    const onMove = (e) => {
+      if (e.isTrusted) aim(e.clientX, e.clientY);
+    };
+    const onClick = (e) => {
+      if (!e.isTrusted) return;
+      swallow(e);
+      aim(e.clientX, e.clientY);
+      const el = current();
+      stop();
+      hidePicked(el);
+    };
+    const onKey = (e) => {
+      if (!e.isTrusted) return;
+      if (e.key === "Escape") {
+        swallow(e);
+        stop();
+      } else if (e.key === "ArrowUp" && chain.length) {
+        swallow(e);
+        idx = Math.min(idx + 1, chain.length - 1);
+        draw();
+      } else if (e.key === "ArrowDown" && chain.length) {
+        swallow(e);
+        idx = Math.max(idx - 1, 0);
+        draw();
+      }
+    };
+    const blocked = ["mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "contextmenu", "dblclick"];
+    const timeout = setTimeout(() => stop(), 60000);
+    function stop() {
+      clearTimeout(timeout);
+      window.removeEventListener("mousemove", onMove, true);
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", draw, true);
+      for (const t of blocked) window.removeEventListener(t, swallow, true);
+      try {
+        hostEl.remove();
+      } catch (e) {}
+      picker = null;
+    }
+    window.addEventListener("mousemove", onMove, true);
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", draw, true);
+    for (const t of blocked) window.addEventListener(t, swallow, true);
+    picker = { stop };
+  }
+
   // ---------- scan loop ----------
 
   function runScan() {
@@ -503,6 +829,7 @@
     const cache = new Map();
     const banners = findBanners(cache);
     state.bannerFound = banners.length > 0;
+    if (banners.length && !state.bannerSeenAt) state.bannerSeenAt = Date.now();
 
     if (verifyPending()) return;
     if (tryRejectSpecific(cache)) return;
@@ -542,7 +869,18 @@
       if (!msg || typeof msg !== "object") return;
       if (sender && sender.id && sender.id !== chrome.runtime.id) return;
       if (msg.type === "ncp:hide-banner") {
+        for (const o of Array.isArray(msg.frameOrigins) ? msg.frameOrigins : []) {
+          if (typeof o === "string") state.frameOrigins.add(o);
+        }
         enterHideMode();
+      } else if (msg.type === "ncp:show-prompt") {
+        if (IS_TOP) {
+          state.promptAsked = true;
+          showPrompt();
+        }
+      } else if (msg.type === "ncp:pick") {
+        if (IS_TOP) startPicker();
+        sendResponse({ ok: IS_TOP });
       } else if (msg.type === "ncp:force-run") {
         // Explicit user request from the popup: start over with fresh budgets.
         Object.assign(state, { handled: false, rejected: false, pending: null, clicks: 0, settingsClicks: 0 });
@@ -568,9 +906,16 @@
   function init() {
     state.startedAt = Date.now();
     sendMsg({ type: "ncp:status" }, (res) => {
-      if (res && res.blocked) enterHideMode();
+      if (!res) return;
+      for (const o of Array.isArray(res.frameOrigins) ? res.frameOrigins : []) {
+        if (typeof o === "string") state.frameOrigins.add(o);
+      }
+      if (Array.isArray(res.picks)) state.picks = res.picks.filter((x) => typeof x === "string").slice(0, 20);
+      if (res.blocked || res.hidden) enterHideMode();
+      else applyPicks();
     });
     startLoop(SCAN_WINDOW_MS);
+    ensureObserver();
     window.addEventListener("load", () =>
       setTimeout(() => {
         try {

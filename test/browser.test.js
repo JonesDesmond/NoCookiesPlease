@@ -93,6 +93,43 @@ const fixtures = {
       </div>
     </div>`),
 
+  // Consent dialog in a cross-origin iframe that offers no reject option.
+  frameNoRejectTop: (port) => page(`
+    <div style="height:3000px">Long article</div>
+    <div id="cmpwrap" style="position:fixed;inset:0;background:rgba(0,0,0,.5)">
+      <iframe id="cmpframe" src="http://127.0.0.1:${port}/frame-accept-only"
+              style="display:block;width:60%;height:60%;margin:10% auto;border:0;background:#fff"></iframe>
+    </div>`, "<style>html{overflow:hidden}</style>"),
+
+  frameAcceptOnly: () => page(`
+    <div><h2>We use cookies</h2><p>We and our partners store cookies on your device.</p>
+      <button id="frame-accept">Accept all</button></div>`),
+
+  // A banner the extension cannot recognize (Welsh, no cookie wording),
+  // with a separate backdrop and a scroll lock.
+  unrecognized: () => page(`
+    <div style="height:3000px">Long article</div>
+    <div class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.5)"></div>
+    <div id="weird" style="position:fixed;left:20%;right:20%;bottom:20%;background:#fff;padding:20px">
+      Mae'r wefan hon yn defnyddio data. <button id="iawn" onclick="window.__pageSawClick = true">Iawn</button>
+    </div>`, "<style>body{overflow:hidden}</style>"),
+
+  late: () => page(`<p>Article</p>
+    <script>
+      setTimeout(() => {
+        document.body.insertAdjacentHTML("beforeend",
+          '<div id="lb" style="${FIXED}">We use cookies. <button id="late-accept">Accept all</button>' +
+          '<button id="late-reject" onclick="lb.remove()">Reject all</button></div>');
+      }, 27000);
+    </script>`),
+
+  langPl: () => page(`<div id="b" style="${FIXED}">Używamy plików cookie, aby ulepszyć serwis.
+    <button id="pl-accept">Akceptuj wszystkie</button><button id="pl-reject" onclick="b.remove()">Odrzuć wszystkie</button></div>`),
+  langSv: () => page(`<div id="b" style="${FIXED}">Vi använder kakor för att förbättra webbplatsen.
+    <button id="sv-accept">Godkänn alla</button><button id="sv-reject" onclick="b.remove()">Avvisa alla</button></div>`),
+  langPt: () => page(`<div id="b" style="${FIXED}">Utilizamos cookies para melhorar a sua experiência.
+    <button id="pt-accept">Aceitar tudo</button><button id="pt-reject" onclick="b.remove()">Rejeitar tudo</button></div>`),
+
   toggles: () => togglesPage(false),
   togglesStuck: () => togglesPage(true),
 
@@ -229,7 +266,10 @@ async function main() {
   const foreignRequests = [];
   ctx.on("request", (r) => {
     const u = r.url();
-    if (!u.startsWith(A) && !u.startsWith(B) && !/^(chrome-extension|data|about|blob):/.test(u)) foreignRequests.push(u);
+    if (/^(chrome-extension|data|about|blob):/.test(u)) return;
+    const { hostname, port: p } = new URL(u);
+    const ours = Number(p) === port && (hostname === "127.0.0.1" || hostname === "localhost" || hostname.endsWith(".localhost"));
+    if (!ours) foreignRequests.push(u);
   });
 
   let [sw] = ctx.serviceWorkers();
@@ -340,7 +380,7 @@ async function main() {
       const pg = await open(`${A}/heavy`, 3000);
       const tasks = await pg.evaluate(() => window.__longTasks);
       const worst = Math.max(0, ...tasks);
-      assert.ok(worst < 250, "long task of " + Math.round(worst) + "ms");
+      assert.ok(worst < 150, "long task of " + Math.round(worst) + "ms");
       assert.deepStrictEqual(await pg.evaluate(() => __clicks), []);
       await pg.close();
     },
@@ -418,6 +458,88 @@ async function main() {
     await popupPage.close();
     await pg.close();
   };
+
+  const tabIdFor = (url) =>
+    extPage.evaluate(async (url) => (await chrome.tabs.query({})).find((t) => t.url === url).id, url);
+
+  Object.assign(scenarios, {
+    async "Polish, Swedish and Portuguese banners are rejected"() {
+      for (const [path, id] of [["lang-pl", "pl-reject"], ["lang-sv", "sv-reject"], ["lang-pt", "pt-reject"]]) {
+        const pg = await open(`${A}/${path}`, 2000);
+        assert.deepStrictEqual(await pg.evaluate(() => __clicks), [id], path);
+        await pg.close();
+      }
+    },
+
+    async "consent iframe without reject: card in top page; Hide removes the overlay and unlocks scrolling"() {
+      const url = `http://frame.localhost:${port}/frame-no-reject-top`;
+      const pg = await open(url, 0);
+      let pos = null;
+      for (let i = 0; i < 48 && !pos; i++) {
+        await sleep(250);
+        pos = await locateInClosedShadow(pg, "Hide banner");
+      }
+      assert.ok(pos, "the top page must ask about a banner it cannot see (inside the iframe)");
+      assert.strictEqual(await pg.evaluate(() => getComputedStyle(document.documentElement).overflowY), "hidden");
+      await pg.mouse.click(pos.x, pos.y);
+      await sleep(800);
+      const r = await pg.evaluate(() => {
+        window.scrollTo(0, 500);
+        return { wrap: getComputedStyle(cmpwrap).display, y: window.scrollY };
+      });
+      assert.deepStrictEqual(r, { wrap: "none", y: 500 }, "overlay hidden and page scrollable");
+      const frame = pg.frames().find((f) => f.url().includes("frame-accept-only"));
+      assert.deepStrictEqual(await frame.evaluate(() => __clicks), [], "accept never clicked");
+      assert.ok((await tabMetrics(url)).page.hidden >= 1);
+
+      await pg.reload();
+      await sleep(1500);
+      assert.strictEqual(await pg.evaluate(() => getComputedStyle(cmpwrap).display), "none", "remembered for the session");
+      await pg.close();
+    },
+
+    async "picker hides an unrecognized banner + backdrop, unlocks scrolling, remembers it; reset restores"() {
+      const url = `http://pick.localhost:${port}/unrecognized`;
+      const pg = await open(url, 1500);
+      assert.strictEqual(await pg.evaluate(() => getComputedStyle(weird).display), "block", "not auto-detected");
+
+      const tabId = await tabIdFor(url);
+      await extPage.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: "ncp:pick" }, { frameId: 0 }), tabId);
+      const b = await pg.locator("#iawn").boundingBox();
+      await pg.mouse.move(b.x + 5, b.y + 5);
+      await sleep(200);
+      await pg.mouse.click(b.x + 5, b.y + 5);
+      await sleep(500);
+      const r = await pg.evaluate(() => {
+        window.scrollTo(0, 400);
+        return {
+          banner: getComputedStyle(weird).display,
+          backdrop: getComputedStyle(document.querySelector(".modal-backdrop")).display,
+          y: window.scrollY,
+          pageSawClick: !!window.__pageSawClick || __clicks.length > 0,
+        };
+      });
+      assert.deepStrictEqual(r, { banner: "none", backdrop: "none", y: 400, pageSawClick: false });
+      assert.strictEqual((await tabMetrics(url)).page.hidden, 1);
+
+      await pg.reload();
+      await sleep(1200);
+      assert.strictEqual(await pg.evaluate(() => getComputedStyle(weird).display), "none", "picked banner remembered");
+
+      const res = await extPage.evaluate(() => chrome.runtime.sendMessage({ type: "ncp:resetSite", host: "pick.localhost" }));
+      assert.strictEqual(res.ok, true);
+      await pg.reload();
+      await sleep(1200);
+      assert.strictEqual(await pg.evaluate(() => getComputedStyle(weird).display), "block", "reset shows it again");
+      await pg.close();
+    },
+
+    async "a banner appearing after the first 25 s is still rejected"() {
+      const pg = await open(`${A}/late`, 29500);
+      assert.deepStrictEqual(await pg.evaluate(() => __clicks), ["late-reject"]);
+      await pg.close();
+    },
+  });
 
   let failed = 0;
   for (const [name, fn] of Object.entries(scenarios)) {

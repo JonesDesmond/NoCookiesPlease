@@ -3,10 +3,12 @@
 // NoCookiesPlease background script (service worker in Chromium, event page
 // in Firefox).
 // Privacy contract: this script never performs network requests and never
-// writes to disk. Prompt state lives in memory; cookie blocks live in
-// session-scoped declarativeNetRequest rules; the "denied" counters live in
-// chrome.storage.session (memory-only, numbers and tab ids, never site
-// names). All of it is wiped when the browser closes.
+// writes to disk. Cookie blocks live in session-scoped declarativeNetRequest
+// rules. Everything else lives in chrome.storage.session, which browsers keep
+// in memory only: the "denied" counters (numbers and tab ids) and per-site
+// choices (sites you were asked about or chose to hide banners on, consent
+// iframe origins seen there, and banners you picked to hide). All of it is
+// wiped when the browser closes.
 //
 // Trust model: content scripts run inside arbitrary web pages and are treated
 // as untrusted. They can only act on the site of the tab they run in (taken
@@ -15,9 +17,10 @@
 // popup page.
 
 const MAX_BLOCKED_HOSTS = 1000; // 2 rules per host; DNR allows 5000 session rules
-const MAX_PROMPTED_HOSTS = 5000;
-
-const promptedHosts = new Set();
+const MAX_SITE_HOSTS = 5000;
+const MAX_FRAMES_PER_HOST = 10;
+const MAX_PICKS_PER_HOST = 20;
+const MAX_SELECTOR_LENGTH = 300;
 
 const dnr =
   typeof chrome !== "undefined" && chrome.declarativeNetRequest
@@ -139,7 +142,7 @@ const METRICS_KEY = "ncpMetrics";
 
 const sessionStore =
   typeof chrome !== "undefined" && chrome.storage && chrome.storage.session ? chrome.storage.session : null;
-let memoryMetrics = null; // fallback when storage.session is unavailable
+const memoryStore = {}; // fallback when storage.session is unavailable
 
 try {
   if (sessionStore && sessionStore.setAccessLevel) {
@@ -153,41 +156,81 @@ function emptyCounts() {
   return c;
 }
 
-async function loadMetrics() {
-  if (!sessionStore) return memoryMetrics || { session: emptyCounts(), tabs: {} };
+async function loadKey(key, fallback) {
+  if (!sessionStore) return memoryStore[key] || fallback();
   try {
-    const got = await sessionStore.get(METRICS_KEY);
-    return got[METRICS_KEY] || { session: emptyCounts(), tabs: {} };
+    const got = await sessionStore.get(key);
+    return got[key] || fallback();
   } catch (e) {
-    return { session: emptyCounts(), tabs: {} };
+    return fallback();
   }
 }
 
-async function saveMetrics(m) {
+async function saveKey(key, value) {
   if (!sessionStore) {
-    memoryMetrics = m;
+    memoryStore[key] = value;
     return;
   }
   try {
-    await sessionStore.set({ [METRICS_KEY]: m });
+    await sessionStore.set({ [key]: value });
   } catch (e) {}
 }
 
-let metricsQueue = Promise.resolve();
-function updateMetrics(fn) {
-  const run = metricsQueue.then(async () => {
-    const m = await loadMetrics();
-    const res = fn(m);
-    await saveMetrics(m);
+// One queue for all session-state read-modify-writes: updates are atomic and
+// reads never see a stale value.
+let sessionQueue = Promise.resolve();
+function updateKey(key, fallback, fn) {
+  const run = sessionQueue.then(async () => {
+    const v = await loadKey(key, fallback);
+    const res = fn(v);
+    await saveKey(key, v);
     return res;
   });
-  metricsQueue = run.catch(() => {});
+  sessionQueue = run.catch(() => {});
   return run;
 }
+function readKey(key, fallback) {
+  return sessionQueue.then(() => loadKey(key, fallback));
+}
 
-// Reads wait for queued writes, so the popup never sees a stale count.
-function readMetrics() {
-  return metricsQueue.then(loadMetrics);
+const emptyMetrics = () => ({ session: emptyCounts(), tabs: {} });
+const updateMetrics = (fn) => updateKey(METRICS_KEY, emptyMetrics, fn);
+const readMetrics = () => readKey(METRICS_KEY, emptyMetrics);
+
+// ---------- per-site session state ----------
+
+const SITES_KEY = "ncpSites";
+const emptySites = () => ({ prompted: {}, hidden: {}, frames: {}, picks: {} });
+const updateSites = (fn) => updateKey(SITES_KEY, emptySites, fn);
+const readSites = () => readKey(SITES_KEY, emptySites);
+
+function capHosts(map) {
+  if (Object.keys(map).length >= MAX_SITE_HOSTS) for (const k of Object.keys(map)) delete map[k];
+}
+
+function markPrompted(sites, host) {
+  capHosts(sites.prompted);
+  sites.prompted[host] = 1;
+}
+
+// Origin of a frame, from browser-provided sender info (http/https only).
+function frameOrigin(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function validSelector(sel) {
+  return (
+    typeof sel === "string" &&
+    sel.length > 0 &&
+    sel.length <= MAX_SELECTOR_LENGTH &&
+    !/[{}<>\n\r]/.test(sel) &&
+    !/^\s*(html|body|:root)\s*$/i.test(sel)
+  );
 }
 
 function sanitizeCounts(raw) {
@@ -245,17 +288,22 @@ try {
   });
 } catch (e) {}
 
-function hideInTab(tabId) {
+// Tell every frame of the tab to hide banners. frameOrigins lets the top
+// page also hide the iframes that hold consent dialogs.
+function hideInTab(tabId, frameOrigins) {
   try {
-    chrome.tabs.sendMessage(tabId, { type: "ncp:hide-banner" }, () => {
+    chrome.tabs.sendMessage(tabId, { type: "ncp:hide-banner", frameOrigins: frameOrigins || [] }, () => {
       void chrome.runtime.lastError;
     });
   } catch (e) {}
 }
 
-function markPrompted(host) {
-  if (promptedHosts.size >= MAX_PROMPTED_HOSTS) promptedHosts.clear();
-  promptedHosts.add(host);
+function showPromptInTab(tabId) {
+  try {
+    chrome.tabs.sendMessage(tabId, { type: "ncp:show-prompt" }, { frameId: 0 }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {}
 }
 
 function isExtensionPage(sender) {
@@ -270,18 +318,46 @@ function senderTopHost(sender) {
   return hostFromUrl(sender.frameId === 0 ? sender.url : sender.tab.url);
 }
 
+// Atomic "may I ask the user on this site?" + "I am asking now".
+async function claimPrompt(host) {
+  const claimed = await updateSites((s) => {
+    if (s.prompted[host]) return false;
+    markPrompted(s, host);
+    return true;
+  });
+  return claimed && !(await isBlocked(host));
+}
+
 const POPUP_HANDLERS = {
   async "ncp:status"(msg) {
     const host = validHost(msg.host);
     if (!host) return { ok: false, error: "invalid host", supported: dnrSupported() };
-    return { blocked: await isBlocked(host), prompted: promptedHosts.has(host), supported: dnrSupported() };
+    const sites = await readSites();
+    return {
+      blocked: await isBlocked(host),
+      prompted: !!sites.prompted[host],
+      hidden: !!sites.hidden[host],
+      picks: (sites.picks[host] || []).length,
+      supported: dnrSupported(),
+    };
   },
   async "ncp:block"(msg) {
     const host = validHost(msg.host);
     if (!host) return { ok: false, supported: dnrSupported(), error: "invalid host" };
     const res = await addBlock(host);
-    if (res.ok && Number.isInteger(msg.tabId)) hideInTab(msg.tabId);
+    if (res.ok && Number.isInteger(msg.tabId)) hideInTab(msg.tabId, (await readSites()).frames[host]);
     return res;
+  },
+  // "Stop hiding banners on this site": forget hide choices and picked banners.
+  async "ncp:resetSite"(msg) {
+    const host = validHost(msg.host);
+    if (!host) return { ok: false, error: "invalid host" };
+    await updateSites((s) => {
+      delete s.hidden[host];
+      delete s.picks[host];
+      delete s.prompted[host];
+    });
+    return { ok: true };
   },
   async "ncp:unblock"(msg) {
     const host = validHost(msg.host);
@@ -298,9 +374,17 @@ const POPUP_HANDLERS = {
 const CONTENT_HANDLERS = {
   async "ncp:status"(msg, sender) {
     // Sent once when a page starts loading; the top frame's starts a new page.
-    if (sender.frameId === 0) await resetTabMetrics(sender.tab.id);
+    const top = sender.frameId === 0;
+    if (top) await resetTabMetrics(sender.tab.id);
     const host = senderTopHost(sender);
-    return { blocked: await isBlocked(host), supported: dnrSupported() };
+    const sites = host ? await readSites() : emptySites();
+    return {
+      blocked: await isBlocked(host),
+      hidden: !!(host && sites.hidden[host]),
+      frameOrigins: top && host ? sites.frames[host] || [] : [],
+      picks: top && host ? sites.picks[host] || [] : [],
+      supported: dnrSupported(),
+    };
   },
   // A frame reports what it verifiably denied (any frame: consent dialogs
   // often live in iframes). Counted against the sender's own tab only.
@@ -313,20 +397,56 @@ const CONTENT_HANDLERS = {
   // Atomically "may I ask the user on this site?" + "I am asking now".
   async "ncp:claimPrompt"(msg, sender) {
     const host = sender.frameId === 0 ? senderTopHost(sender) : null;
-    if (!host || promptedHosts.has(host)) return { prompt: false };
-    markPrompted(host); // before any await, so concurrent claims cannot both win
-    return { prompt: !(await isBlocked(host)) };
+    if (!host) return { prompt: false };
+    return { prompt: await claimPrompt(host) };
+  },
+  // A sub-frame (consent iframe) found a banner it cannot resolve. The top
+  // page cannot see inside it, so the background asks the top frame to show
+  // the card, and remembers the iframe's origin so "hide" can remove it.
+  async "ncp:frameBanner"(msg, sender) {
+    const host = sender.frameId !== 0 ? senderTopHost(sender) : null;
+    const origin = frameOrigin(sender.url);
+    if (!host || !origin) return { ok: false };
+    await updateSites((s) => {
+      const list = s.frames[host] || [];
+      if (list.includes(origin)) return;
+      if (!(host in s.frames)) capHosts(s.frames);
+      s.frames[host] = list.concat(origin).slice(-MAX_FRAMES_PER_HOST);
+    });
+    if (await claimPrompt(host)) showPromptInTab(sender.tab.id);
+    return { ok: true };
   },
   async "ncp:decision"(msg, sender) {
     const host = sender.frameId === 0 ? senderTopHost(sender) : null;
     if (!host || !["hide", "block", "leave"].includes(msg.action)) return { ok: false };
-    markPrompted(host);
+    const sites = await updateSites((s) => {
+      markPrompted(s, host);
+      if (msg.action === "hide") {
+        capHosts(s.hidden);
+        s.hidden[host] = 1;
+      }
+      return s;
+    });
+    const frames = sites.frames[host] || [];
     if (msg.action === "block") {
       const res = await addBlock(host);
-      if (res.ok) hideInTab(sender.tab.id);
+      if (res.ok) hideInTab(sender.tab.id, frames);
       return res;
     }
-    if (msg.action === "hide") hideInTab(sender.tab.id);
+    if (msg.action === "hide") hideInTab(sender.tab.id, frames);
+    return { ok: true };
+  },
+  // The user picked a banner with "Hide a banner" (top frame only); hide the
+  // same element on this site for the rest of the session.
+  async "ncp:rememberHide"(msg, sender) {
+    const host = sender.frameId === 0 ? senderTopHost(sender) : null;
+    if (!host || !validSelector(msg.selector)) return { ok: false };
+    await updateSites((s) => {
+      const list = s.picks[host] || [];
+      if (list.includes(msg.selector)) return;
+      if (!(host in s.picks)) capHosts(s.picks);
+      s.picks[host] = list.concat(msg.selector).slice(-MAX_PICKS_PER_HOST);
+    });
     return { ok: true };
   },
 };
@@ -344,5 +464,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { validHost, hostFromUrl, blockRules, RESOURCE_TYPES, METRIC_KINDS };
+  module.exports = { validHost, hostFromUrl, blockRules, validSelector, RESOURCE_TYPES, METRIC_KINDS };
 }

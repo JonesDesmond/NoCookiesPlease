@@ -14,7 +14,9 @@
   // Raw, human-readable label lists. They are normalized (lowercased,
   // diacritics stripped, punctuation removed) at load time, so e.g.
   // "Intérêt légitime" is matched as "interet legitime".
-  // Languages: English, German, French, Spanish, Italian, Dutch, Greek.
+  // Languages: English, German, French, Spanish, Italian, Dutch, Greek,
+  // Polish, Portuguese, Swedish, Danish, Norwegian, Finnish, Czech, Romanian,
+  // Hungarian.
   //
   // Button lists (REJECT_ALL, SETTINGS, SAVE) are matched against the WHOLE
   // button label: the label must equal a phrase, or be a phrase plus only
@@ -53,6 +55,32 @@
       // EL
       "απόρριψη όλων", "απόρριψη", "απόρριψη όλων των cookies", "μόνο τα απαραίτητα",
       "μόνο τα αναγκαία", "άρνηση όλων",
+      // PL
+      "odrzuć wszystkie", "odrzuć", "odmów", "odrzucam", "nie zgadzam się", "tylko niezbędne",
+      "zezwól tylko na niezbędne", "odrzuć wszystkie pliki cookie",
+      // PT
+      "rejeitar tudo", "rejeitar todos", "rejeitar", "recusar", "recusar tudo", "recusar todos",
+      "não aceito", "não aceitar", "apenas necessários", "somente necessários",
+      "aceitar apenas necessários", "continuar sem aceitar",
+      // SV
+      "avvisa alla", "avvisa", "neka", "neka alla", "endast nödvändiga", "bara nödvändiga",
+      "godkänn endast nödvändiga", "tillåt endast nödvändiga",
+      // DA
+      "afvis alle", "afvis", "kun nødvendige", "tillad kun nødvendige", "accepter kun nødvendige",
+      // NO
+      "avvis alle", "avvis", "kun nødvendige", "godta kun nødvendige", "bare nødvendige",
+      // FI
+      "hylkää kaikki", "hylkää", "kieltäydy", "vain välttämättömät", "salli vain välttämättömät",
+      "hyväksy vain välttämättömät",
+      // CS
+      "odmítnout vše", "odmítnout", "zamítnout vše", "odmítnout všechny", "jen nezbytné",
+      "pouze nezbytné",
+      // RO
+      "respinge tot", "respinge toate", "respinge", "refuz", "refuză tot", "refuză toate",
+      "doar necesare", "numai necesare",
+      // HU
+      "összes elutasítása", "elutasítás", "elutasítom", "mind elutasítása", "csak a szükségesek",
+      "csak a szükséges sütik",
     ],
 
     // Buttons that open the preferences / categories panel.
@@ -79,6 +107,27 @@
       "voorkeuren",
       // EL
       "διαχείριση", "ρυθμίσεις", "επιλογές", "προσαρμογή", "διαχείριση cookies",
+      // PL
+      "ustawienia", "dostosuj", "zarządzaj", "zarządzaj opcjami", "więcej opcji",
+      "ustawienia plików cookie", "ustawienia prywatności",
+      // PT
+      "definições", "configurações", "personalizar", "gerir preferências", "gerenciar preferências",
+      "gerir cookies", "mais opções", "opções",
+      // SV
+      "inställningar", "anpassa", "hantera", "hantera inställningar", "fler alternativ",
+      "cookieinställningar",
+      // DA
+      "indstillinger", "tilpas", "administrer", "flere valgmuligheder",
+      // NO
+      "innstillinger", "tilpass", "administrer", "flere alternativer",
+      // FI
+      "asetukset", "evästeasetukset", "mukauta", "hallinnoi", "lisää vaihtoehtoja",
+      // CS
+      "nastavení", "přizpůsobit", "spravovat", "více možností", "nastavení cookies",
+      // RO
+      "setări", "personalizează", "gestionează", "mai multe opțiuni", "setări cookie",
+      // HU
+      "beállítások", "testreszabás", "kezelés", "további lehetőségek", "süti beállítások",
     ],
 
     // Buttons that persist the current selection (after toggles were switched off).
@@ -105,6 +154,26 @@
       "selectie accepteren", "voorkeuren opslaan",
       // EL
       "αποθήκευση", "επιβεβαίωση", "εφαρμογή", "αποθήκευση επιλογών",
+      // PL
+      "zapisz", "zapisz ustawienia", "zapisz wybór", "zapisz moje wybory", "potwierdź",
+      "potwierdź wybór", "potwierdź moje wybory",
+      // PT
+      "guardar", "salvar", "confirmar escolhas", "guardar preferências", "salvar preferências",
+      "confirmar as minhas escolhas", "aceitar seleção",
+      // SV
+      "spara", "spara inställningar", "spara val", "bekräfta", "bekräfta val", "bekräfta mina val",
+      // DA
+      "gem", "gem indstillinger", "gem valg", "bekræft", "bekræft valg",
+      // NO
+      "lagre", "lagre innstillinger", "lagre valg", "bekreft", "bekreft valg",
+      // FI
+      "tallenna", "tallenna asetukset", "tallenna valinnat", "vahvista", "vahvista valinnat",
+      // CS
+      "uložit", "uložit nastavení", "uložit výběr", "potvrdit", "potvrdit výběr",
+      // RO
+      "salvează", "salvează setările", "salvează preferințele", "confirmă", "confirmă alegerile",
+      // HU
+      "mentés", "beállítások mentése", "kiválasztottak mentése", "megerősítés",
     ],
 
     // Words allowed around a button phrase without changing its meaning.
@@ -126,6 +195,22 @@
       "alles", "en", "sluiten", "mijn", "keuzes", "niet", "optionele",
       // EL
       "όλα", "όλων", "των", "τα", "και", "κλείσιμο", "μου",
+      // PL
+      "wszystkie", "pliki", "zamknij", "moje",
+      // PT
+      "tudo", "os", "fechar", "as", "minhas",
+      // SV
+      "alla", "och", "stäng", "kakor", "mina",
+      // DA / NO
+      "og", "luk", "lukk", "informasjonskapsler", "mine",
+      // FI
+      "kaikki", "ja", "sulje", "evästeet",
+      // CS
+      "vše", "všechny", "zavřít",
+      // RO
+      "tot", "toate", "și", "închide", "cookie urile",
+      // HU
+      "összes", "és", "bezárás", "sütik",
     ],
 
     // Labels that grant consent. A button whose label contains one of these is
@@ -138,6 +223,25 @@
       "acepto", "permitir", "accetta", "accetto", "accetta tutti", "consenti",
       "accepteren", "alles accepteren", "akkoord", "toestaan", "αποδοχή", "αποδοχή όλων",
       "συμφωνώ", "αποδέχομαι",
+      // PL
+      "akceptuj", "akceptuję", "zaakceptuj", "zaakceptuj wszystkie", "akceptuj wszystkie",
+      "zgadzam się", "zezwól na wszystkie", "przejdź do serwisu",
+      // PT
+      "aceitar", "aceito", "aceitar tudo", "aceitar todos", "concordo", "permitir todos",
+      // SV
+      "godkänn", "godkänn alla", "acceptera", "acceptera alla", "tillåt alla", "jag godkänner",
+      // DA
+      "accepter", "accepter alle", "tillad alle", "jeg accepterer",
+      // NO
+      "godta", "godta alle", "aksepter", "aksepter alle", "tillat alle", "jeg godtar",
+      // FI
+      "hyväksy", "hyväksy kaikki", "salli kaikki", "hyväksyn",
+      // CS
+      "přijmout", "přijmout vše", "souhlasím", "povolit vše", "přijmout všechny",
+      // RO
+      "acceptă", "acceptă tot", "acceptă toate", "accept tot", "sunt de acord", "permite toate",
+      // HU
+      "elfogadom", "összes elfogadása", "elfogadás", "mind elfogadása", "engedélyezem",
     ],
 
     // Categories that must stay ON (strictly necessary / functional / security).
@@ -159,6 +263,22 @@
       // EL
       "απαραίτητο", "απαραίτητα", "αναγκαίο", "αναγκαία", "βασικό", "βασικά", "υποχρεωτικό",
       "υποχρεωτικά", "αυστηρά", "ασφάλεια", "λειτουργικό", "λειτουργικά",
+      // PL
+      "niezbędne", "konieczne", "wymagane", "funkcjonalne", "techniczne",
+      // PT
+      "necessários", "essenciais", "estritamente", "obrigatórios", "funcionais",
+      // SV
+      "nödvändiga", "nödvändig", "funktionella", "strikt nödvändiga",
+      // DA / NO
+      "nødvendige", "nødvendig", "funktionelle", "strengt",
+      // FI
+      "välttämättömät", "välttämätön", "pakolliset", "toiminnalliset",
+      // CS
+      "nezbytné", "nutné", "funkční",
+      // RO
+      "necesare", "esențiale", "strict necesare", "funcționale",
+      // HU
+      "szükséges", "elengedhetetlen", "funkcionális",
     ],
 
     // Optional categories that get switched OFF.
@@ -183,6 +303,22 @@
       // EL
       "μάρκετινγκ", "διαφήμιση", "διαφημιση", "αναλυτικά", "αναλυτικα", "στατιστικά", "στατιστικα",
       "εξατομίκευση", "κοινωνικά δίκτυα", "παρακολούθηση",
+      // PL
+      "reklam", "analityczn", "statystyczn", "personalizac", "media społecznościowe",
+      // PT
+      "publicidade", "análise", "analíticos", "estatísticas", "personalização", "desempenho",
+      // SV
+      "marknadsföring", "statistik", "analys", "anpassning", "annonser",
+      // DA / NO
+      "markedsføring", "statistikk", "præferencer", "annonser",
+      // FI
+      "markkinointi", "tilastot", "analytiikka", "mainonta", "personointi",
+      // CS
+      "marketingové", "analytické", "statistické", "personalizace", "reklamní",
+      // RO
+      "analitice", "statistice", "publicitate", "personalizare",
+      // HU
+      "statisztika", "analitika", "hirdetés", "személyre szabás",
     ],
 
     // "Legitimate interest" toggles — always switched OFF.
@@ -194,6 +330,15 @@
       "interesse legittimo", // IT
       "gerechtvaardigd belang", // NL
       "έννομο συμφέρον", // EL
+      "prawnie uzasadniony interes", "uzasadniony interes", // PL
+      "interesse legítimo", // PT
+      "berättigat intresse", // SV
+      "legitim interesse", // DA
+      "berettiget interesse", // NO
+      "oikeutettu etu", // FI
+      "oprávněný zájem", // CS
+      "interes legitim", // RO
+      "jogos érdek", // HU
     ],
 
     // Words that identify a cookie/consent banner. Deliberately specific:
@@ -206,6 +351,20 @@
       "consenso", "interesse legittimo",
       "toestemming", "gerechtvaardigd belang",
       "συγκατάθεση", "έννομο συμφέρον",
+      "zgoda", "zgody", "zgodę", // PL
+      "consentimento", // PT
+      "samtycke", // SV
+      "samtykke", // DA / NO
+      "suostumus", // FI
+      "souhlas", // CS
+      "consimțământ", "consimtamant", // RO
+      "hozzájárulás", // HU
+    ],
+
+    // Words for "cookie(s)" (matched as word prefixes). A banner must mention
+    // one of these (or legitimate interest) unless it is a dialog/overlay.
+    COOKIE_WORDS: [
+      "cookie", "kakor", "kakan", "informasjonskapsl", "ciastecz", "evaste", "suti",
     ],
   };
 

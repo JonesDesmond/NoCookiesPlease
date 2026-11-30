@@ -2,16 +2,20 @@
 
 A browser extension (Chrome, Edge, Firefox, Safari) that automatically **rejects cookie-consent banners** on every website and switches off every optional category — explicitly including **"legitimate interest"** toggles — whenever a site only offers a preferences panel.
 
-**Fully local.** The extension never saves data to disk, sends, or shares it: no network requests, no analytics, no remote code. Everything is computed in memory on your PC. Any per-site decision you make (e.g. "block cookies on this site") is kept only in *session-scoped* browser rules, and the "denied" counters live in memory-only session storage; both are wiped when the browser closes.
+**Fully local.** The extension never saves data to disk, sends, or shares it: no network requests, no analytics, no remote code. Everything is computed in memory on your PC. Any per-site decision you make (e.g. "block cookies on this site", "hide banners here") and the "denied" counters are kept only in *session-scoped* browser rules and memory-only session storage; all of it is wiped when the browser closes.
 
 ## How it works
 
-A content script runs at `document_start` in **every page and every frame** (many consent banners live inside cross-origin iframes), pierces shadow DOM, and rescans the page for ~25 s:
+A content script runs at `document_start` in **every page and every frame** (many consent banners live inside cross-origin iframes), pierces shadow DOM, scans the page for ~25 s, and afterwards keeps watching for banners that appear later:
 
-1. **Reject-all first.** Clicks "Reject all / Decline / Only necessary / …" using known CMP selectors (OneTrust, Cookiebot, CookieYes, Osano, Didomi) plus generic label matching in **English, German, French, Spanish, Italian, Dutch, and Greek** (diacritics-insensitive).
+1. **Reject-all first.** Clicks "Reject all / Decline / Only necessary / …" using known CMP selectors (OneTrust, Cookiebot, CookieYes, Osano, Didomi) plus generic label matching in **English, German, French, Spanish, Italian, Dutch, Greek, Polish, Portuguese, Swedish, Danish, Norwegian, Finnish, Czech, Romanian, and Hungarian** (diacritics-insensitive).
 2. **No reject-all? Open preferences.** Clicks "Manage / Settings / Preferences", then switches **off** every toggle that is not strictly necessary: optional categories (marketing, analytics, personalization, …), unlabeled purposes, and **always** any toggle labeled "legitimate interest" ("berechtigtes Interesse", "intérêt légitime", "interés legítimo", "interesse legittimo", "gerechtvaardigd belang", "έννομο συμφέρον", …). Strictly-necessary/functional categories stay on. Only once every one of those toggles is *verified* off does it click "Save / Confirm"; if a toggle refuses to switch off, nothing is saved.
-3. **Still nothing?** After ~6 s the top page asks *you* (small in-page card): **Hide banner**, **Hide + block cookies on this site (this session)**, or **Leave banner**. Asked at most once per site per browser session.
+3. **Still nothing?** When a banner stays unresolved for ~6 s, the page asks *you* (small in-page card): **Hide banner**, **Hide + block cookies on this site (this session)**, or **Leave banner**. This also works when the banner lives inside a consent iframe the page itself cannot see into. Asked at most once per site per browser session; "Hide" is remembered for the site until the browser closes. Hiding also gives the page back: scrolling is unlocked and empty dimming backdrops are removed.
 4. **Optional hard block.** "Block cookies on this site" adds *session-only* `declarativeNetRequest` rules that remove the `Cookie` and `Set-Cookie` headers on every request **to** the site and every request the site's pages **make** (including third-party trackers). Scripts on the page can still keep data in the page itself (`document.cookie`, local storage), so this is strong but not absolute. The toolbar popup tells you when the browser does not support it. Note: blocking cookies on a site can break logins there.
+
+### When the banner is not recognized at all
+
+Use the toolbar popup's **Hide a banner on this page… (click it)**: the page shows a picker, you point at the banner and click (↑/↓ resize the selection, Esc cancels). The banner is hidden, scrolling is unlocked, and the same banner stays hidden on that site until the browser closes. **Stop hiding banners on this site** in the popup undoes it. The popup's **Block cookies on this site** works whether or not a banner was recognized.
 
 ### What it will never click
 
@@ -69,7 +73,7 @@ Then open `safari/NoCookiesPlease.xcodeproj` in Xcode, set your Apple Developer 
 
 ## Privacy guarantees
 
-- Nothing is written to disk. The `storage` permission is used only for `storage.session`, which browsers keep in memory and clear when they close. It holds the "denied" counters (numbers and tab ids, never site names); disk-backed storage (`storage.local`/`sync`, `localStorage`, IndexedDB) is never used (enforced by `test/manifest.test.js`).
+- Nothing is written to disk. The `storage` permission is used only for `storage.session`, which browsers keep in memory and clear when they close. It holds the "denied" counters (numbers and tab ids) and your per-site choices for this session: sites you were asked about or chose to hide banners on, origins of consent iframes seen there, and banners you picked to hide. Disk-backed storage (`storage.local`/`sync`, `localStorage`, IndexedDB) is never used (enforced by `test/manifest.test.js`).
 - No network requests are made by the extension at all (checked statically by `test/manifest.test.js` and at runtime by `test/browser.test.js`).
 - Web pages cannot drive the extension: content scripts can only act on the site of their own tab (the background takes the site from the browser, never from the message), only the toolbar popup can block/unblock a site, and the in-page card ignores clicks that do not come from the user.
 - Per-site prompts and cookie blocks live only in memory / session rules and disappear when the browser closes.
@@ -78,7 +82,9 @@ Then open `safari/NoCookiesPlease.xcodeproj` in Xcode, set your Apple Developer 
 ## Limitations
 
 - Hiding a banner is cosmetic; only the session cookie-block actually prevents `Set-Cookie` headers, and only where the browser supports it.
-- Some sites re-render their banner or ignore the reject click; the extension retries for ~25 s.
+- Some sites re-render their banner or ignore the reject click; the extension retries a limited number of times, then asks you.
+- Banners in languages not listed above are not recognized automatically; use the popup's picker.
+- On sites using the IAB consent framework, the first-layer "Reject all" may not object to every vendor's legitimate interest; the extension does not yet open vendor lists to object individually.
 - Blocking cookies on a site may break sign-in on that site — that's why it's opt-in per site and session-only.
 
 ## Development

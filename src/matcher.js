@@ -20,26 +20,60 @@
 
   // ---------- button labels: whole-label matching ----------
 
+  // Per-list lookup structures, built once: a Set for exact matches and an
+  // index from first word to phrases, so a label is only compared against
+  // phrases that can start at one of its words.
+  const indexes = new WeakMap();
+  function indexFor(phrases) {
+    let ix = indexes.get(phrases);
+    if (!ix) {
+      const byFirst = new Map();
+      for (const p of phrases) {
+        const w = p.split(" ")[0];
+        if (!byFirst.has(w)) byFirst.set(w, []);
+        byFirst.get(w).push(p);
+      }
+      ix = { all: new Set(phrases), byFirst };
+      indexes.set(phrases, ix);
+    }
+    return ix;
+  }
+
   function isExact(text, phrases) {
     const t = normalizeText(text);
-    return !!t && phrases.includes(t);
+    return !!t && indexFor(phrases).all.has(t);
   }
 
   // True when the label is a phrase from the list, optionally surrounded by
   // filler words only. "Reject all cookies" matches "reject all"; "Confirm
   // order" does not match "confirm" because "order" is not filler.
-  function matchesButtonLabel(text, phrases) {
-    const t = normalizeText(text);
+  function matchesNormalizedLabel(t, phrases) {
     if (!t || t.length > MAX_BUTTON_LABEL) return false;
-    if (phrases.includes(t)) return true;
-    const padded = " " + t + " ";
-    for (const p of phrases) {
-      const idx = padded.indexOf(" " + p + " ");
-      if (idx < 0) continue;
-      const rest = (padded.slice(0, idx) + " " + padded.slice(idx + p.length + 2)).trim();
-      if (!rest || rest.split(" ").every((w) => FILLER.has(w))) return true;
+    const ix = indexFor(phrases);
+    if (ix.all.has(t)) return true;
+    const words = t.split(" ");
+    for (let i = 0; i < words.length; i++) {
+      const candidates = ix.byFirst.get(words[i]);
+      if (!candidates) continue;
+      for (const p of candidates) {
+        const pw = p.split(" ");
+        let ok = true;
+        for (let j = 0; j < pw.length; j++) {
+          if (words[i + j] !== pw[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+        const rest = words.slice(0, i).concat(words.slice(i + pw.length));
+        if (rest.every((w) => FILLER.has(w))) return true;
+      }
     }
     return false;
+  }
+
+  function matchesButtonLabel(text, phrases) {
+    return matchesNormalizedLabel(normalizeText(text), phrases);
   }
 
   const isRejectAll = (text) => matchesButtonLabel(text, L.REJECT_ALL);
@@ -84,17 +118,47 @@
   // A button matches a list when one of its labels matches and none of its
   // labels grants consent (unless that label is an explicit entry of the list,
   // e.g. "Accept only necessary" in REJECT_ALL or "Accept selection" in SAVE).
+  // Normalized labels per element, reused until the raw labels change.
+  const labelCache = new WeakMap();
+  function normalizedLabels(el) {
+    const raw = buttonLabels(el);
+    const key = raw.join("\u0001");
+    const hit = labelCache.get(el);
+    if (hit && hit.key === key) return hit.norm;
+    const norm = raw.map(normalizeText).filter(Boolean);
+    try {
+      labelCache.set(el, { key, norm });
+    } catch (e) {}
+    return norm;
+  }
+
   function buttonMatches(el, phrases) {
-    const labels = buttonLabels(el);
-    if (!labels.some((l) => matchesButtonLabel(l, phrases))) return false;
-    for (const l of labels) {
-      if (isAccept(l) && !isExact(l, phrases)) return false;
+    const labels = normalizedLabels(el);
+    if (!labels.some((t) => matchesNormalizedLabel(t, phrases))) return false;
+    const exact = indexFor(phrases).all;
+    for (const t of labels) {
+      if (matchesNormalizedLabel(t, L.ACCEPT) && !exact.has(t)) return false;
     }
     return true;
   }
 
+  // Cheap pre-check used on every button of the page: can any label start a
+  // reject/settings/save/accept phrase at all?
+  let firstWords = null;
+  function mightBeConsentButton(el) {
+    if (!firstWords) {
+      firstWords = new Set();
+      for (const list of [L.REJECT_ALL, L.SETTINGS, L.SAVE, L.ACCEPT]) for (const w of indexFor(list).byFirst.keys()) firstWords.add(w);
+    }
+    for (const t of normalizedLabels(el)) {
+      if (t.length > MAX_BUTTON_LABEL) continue;
+      for (const w of t.split(" ")) if (firstWords.has(w)) return true;
+    }
+    return false;
+  }
+
   function isConsentGranting(el) {
-    return buttonLabels(el).some(isAccept);
+    return normalizedLabels(el).some((t) => matchesNormalizedLabel(t, L.ACCEPT));
   }
 
   // ---------- toggle categories ----------
@@ -113,6 +177,7 @@
   const isOptionalCategory = (text) => matchesCategory(text, L.OPTIONAL);
   const isLegitimateInterest = (text) => matchesCategory(text, L.LEGITIMATE_INTEREST);
   const isBannerText = (text) => matchesCategory(text, L.BANNER_KEYWORDS);
+  const isCookieText = (text) => matchesCategory(text, L.COOKIE_WORDS) || isLegitimateInterest(text);
 
   function classifyText(text) {
     if (!text || !normalizeText(text)) return null;
@@ -232,10 +297,12 @@
     buttonLabels,
     buttonMatches,
     isConsentGranting,
+    mightBeConsentButton,
     isNecessary,
     isOptionalCategory,
     isLegitimateInterest,
     isBannerText,
+    isCookieText,
     classifyToggle,
     toggleIsOn,
     toggleIsDisabled,

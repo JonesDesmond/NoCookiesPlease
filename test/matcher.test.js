@@ -149,13 +149,36 @@ assert.deepStrictEqual(M.buttonLabels(fakeBtn), ["Reject all cookies", "Reject a
 assert.ok(M.buttonMatches(fakeBtn, L.REJECT_ALL));
 
 // --- label table sanity: every pattern list is non-empty and normalized ---
-for (const key of ["REJECT_ALL", "SETTINGS", "SAVE", "FILLER", "ACCEPT", "NECESSARY", "OPTIONAL", "LEGITIMATE_INTEREST", "BANNER_KEYWORDS", "SPECIFIC_REJECT", "CMP_ROOTS"]) {
+for (const key of ["REJECT_ALL", "SETTINGS", "SAVE", "FILLER", "ACCEPT", "COOKIE_WORDS", "NECESSARY", "OPTIONAL", "LEGITIMATE_INTEREST", "BANNER_KEYWORDS", "SPECIFIC_REJECT", "CMP_ROOTS"]) {
   assert.ok(Array.isArray(L[key]) && L[key].length > 0, key + " must be a non-empty array");
   for (const p of L[key]) {
     if (key === "SPECIFIC_REJECT" || key === "CMP_ROOTS") continue; // CSS selectors are not normalized text
     assert.strictEqual(p, L.normalize(p), key + " pattern not normalized: " + p);
   }
 }
+
+// --- additional languages ---
+for (const label of [
+  "Odrzuć wszystkie", "Rejeitar tudo", "Recusar", "Avvisa alla", "Afvis alle", "Avvis alle",
+  "Hylkää kaikki", "Odmítnout vše", "Respinge tot", "Összes elutasítása", "Tylko niezbędne",
+]) {
+  assert.ok(M.isRejectAll(label), "should be reject-all: " + label);
+}
+for (const label of ["Akceptuj wszystkie", "Aceitar tudo", "Godkänn alla", "Hyväksy kaikki", "Přijmout vše", "Elfogadom"]) {
+  assert.ok(M.isAccept(label), "should be accept: " + label);
+  assert.ok(!M.isRejectAll(label), "accept is not reject: " + label);
+}
+for (const label of ["Godkänn endast nödvändiga", "Hyväksy vain välttämättömät", "Aceitar apenas necessários"]) {
+  assert.ok(M.buttonMatches(btn(null, label), L.REJECT_ALL), "'accept only necessary' rejects: " + label);
+}
+for (const label of ["Prawnie uzasadniony interes", "Interesse legítimo", "Berättigat intresse", "Oikeutettu etu", "Oprávněný zájem", "Jogos érdek"]) {
+  assert.ok(M.isLegitimateInterest(label), "should be LI: " + label);
+}
+// Banners that never say "cookie" in English.
+for (const text of ["Vi använder kakor", "Vi bruker informasjonskapsler", "Käytämme evästeitä", "Używamy ciasteczek", "Ez a weboldal sütiket használ"]) {
+  assert.ok(M.isCookieText(text), "cookie wording: " + text);
+}
+assert.ok(!M.isCookieText("Latest news today"));
 
 // --- known settings-openers must never be in the reject list ---
 assert.ok(!L.SPECIFIC_REJECT.includes("#onetrust-pc-btn-handler"), "OneTrust 'Cookie Settings' is not a reject button");
