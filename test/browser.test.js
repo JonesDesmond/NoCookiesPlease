@@ -397,6 +397,8 @@ async function main() {
   };
 
   scenarios["popup shows page and session metrics"] = async () => {
+    const rejectPage = await open(`${A}/reject`, 2000); // self-contained: two banners in this scenario
+    await rejectPage.close();
     const pg = await open(`${A}/toggles`, 3500);
     const popupPage = await ctx.newPage();
     await popupPage.setViewportSize({ width: 340, height: 600 });
