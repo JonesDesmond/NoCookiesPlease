@@ -30,6 +30,9 @@ assert.strictEqual(cs.match_about_blank, true);
 assert.ok(manifest.background.service_worker, "background.service_worker (Chromium) is required");
 assert.deepStrictEqual(manifest.background.scripts, [manifest.background.service_worker], "background.scripts (Firefox) must load the same file");
 
+// Mozilla requires new add-ons to declare data collection; ours collects none.
+assert.deepStrictEqual(manifest.browser_specific_settings.gecko.data_collection_permissions, { required: ["none"] });
+
 // Every referenced file must exist.
 const referenced = [...cs.js, manifest.background.service_worker, ...manifest.background.scripts, manifest.action.default_popup, ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon)];
 for (const f of referenced) {
